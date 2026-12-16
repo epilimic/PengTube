@@ -1,9 +1,6 @@
 # PengTube
 
-YouTube on your in-game phone. Search, watch with sound, and go full screen without leaving the
-title.
-
-Open the phone, pick the PengTube icon after the last app, and press A or Enter.
+YouTube on your in-game phone. Watch some penguins or search for anything you want! Just whip out your phone and open the PengTube app.
 
 ## Needs
 
@@ -12,11 +9,10 @@ Open the phone, pick the PengTube icon after the last app, and press A or Enter.
 ## Features
 
 - **Search YouTube** right from the phone, with thumbnails.
-- **Penguin button**: the icon beside the search box finds penguin videos. There are 500
-  searches, and none comes again until you've seen them all.
+- **Penguin button**: the penguin icon beside the search box, performs a random penguin search.
 - **Autoplay**: when a video ends, the next one starts. Switch it off at the top.
-- **Full screen**: turn the video sideways to fill the whole phone.
 - **Play in BG**: switch it on at the top, then put the phone away and keep listening.
+- **Full screen**: turn the video sideways to fill the whole phone.
 - **Now playing**: the video's title scrolls under the search box.
 - PengTube opens just as you left it.
 
