@@ -18,8 +18,7 @@ PengVIn with mod ABI 2.8, which adds screens and programs for mods (the `mods/sc
 yet merged).
 
 [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) and `ffmpeg`, from your distribution's
-packages. `yt-dlp` runs through `systemd-run --user` when it is there, since the title's own
-programs have no network.
+packages.
 
 ## Using it
 
