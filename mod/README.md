@@ -19,11 +19,11 @@ Open the phone, pick the PengTube icon after the last app, and press A or Enter.
 
 | Keyboard | Controller | |
 | --- | --- | --- |
-| Arrows | D-pad | Move around |
-| Enter | A | Choose: search, or play a video |
+| Arrows | D-pad | Move around; hold up or down to scroll |
+| Enter | A | Choose, or send a search |
 | Space | X | Pause or play |
 | R | Y | Full screen, and back |
-| Esc or Backspace | B | Back, or close PengTube |
+| Esc or Backspace | B | Back, leave the search box, or close PengTube |
 
 Typing a search needs a keyboard.
 

@@ -4,6 +4,8 @@
 //! PengTube's icon, and every press while it is open, are hidden from the title until they are let
 //! go, so its own selection stays where it was.
 
+use std::time::{Duration, Instant};
+
 /// The presses PengTube looks at, from the pad or the keyboard.
 pub const UP: u8 = 1;
 pub const DOWN: u8 = 2;
@@ -17,6 +19,45 @@ pub const PAUSE: u8 = 64;
 pub const TURN: u8 = 128;
 const ALL: u8 = UP | DOWN | LEFT | RIGHT | ACCEPT;
 const OPEN_ONLY: u8 = BACK | PAUSE | TURN;
+
+/// Up or down held while PengTube is open presses again after [`HOLD_AFTER`], then every
+/// [`HOLD_EVERY`], so a list scrolls without pressing each row.
+pub const HOLD_AFTER: Duration = Duration::from_millis(400);
+pub const HOLD_EVERY: Duration = Duration::from_millis(90);
+
+/// Up or down held, and when it presses again.
+#[derive(Clone, Copy)]
+pub struct Hold {
+    press: u8,
+    next: Option<Instant>,
+}
+
+impl Hold {
+    pub const fn new() -> Self {
+        Hold {
+            press: 0,
+            next: None,
+        }
+    }
+
+    /// One poll at `now` with `down` held: up or down to press again, or 0. Both held together
+    /// press neither again.
+    pub fn poll(&mut self, down: u8, now: Instant) -> u8 {
+        let press = down & (UP | DOWN);
+        if press != self.press {
+            self.press = press;
+            self.next = matches!(press, UP | DOWN).then(|| now + HOLD_AFTER);
+            return 0;
+        }
+        match self.next {
+            Some(next) if now >= next => {
+                self.next = Some(now + HOLD_EVERY);
+                press
+            }
+            _ => 0,
+        }
+    }
+}
 
 /// The pad and the keyboard each hold their own presses.
 pub const PAD: usize = 0;
@@ -310,6 +351,31 @@ mod tests {
             nav.open = true;
             let after = nav.poll(PAD, press, Some(LAST), LAST, true);
             assert_eq!(after, (press, Moved::No), "{name}: PengTube's once open");
+        }
+    }
+
+    #[test]
+    fn up_or_down_held_presses_again_until_let_go() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let (after, every) = (HOLD_AFTER.as_millis() as u64, HOLD_EVERY.as_millis() as u64);
+        let steps = [
+            ("down pressed", DOWN, 0, 0),
+            ("held, not yet", DOWN, after - 1, 0),
+            ("held long enough", DOWN, after, DOWN),
+            ("again too soon", DOWN, after + every - 1, 0),
+            ("again", DOWN, after + every, DOWN),
+            ("up in its place starts over", UP, after + every + 1, 0),
+            ("up held long enough", UP, 2 * after + every + 1, UP),
+            ("both held", UP | DOWN, 3 * after, 0),
+            ("both held long", UP | DOWN, 5 * after, 0),
+            ("let go", 0, 6 * after, 0),
+            ("left held", LEFT, 7 * after, 0),
+            ("left held long", LEFT, 9 * after, 0),
+        ];
+        let mut hold = Hold::new();
+        for (name, down, ms, want) in steps {
+            assert_eq!(hold.poll(down, at(ms)), want, "{name}");
         }
     }
 

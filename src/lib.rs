@@ -38,6 +38,8 @@ static ART: OnceLock<(art::Art, art::Art, Option<art::Art>)> = OnceLock::new();
 /// screen shows, the title's selection on it, and the read itself.
 struct Phone {
     nav: nav::Nav,
+    /// Up or down held on the pad and on the keyboard.
+    holds: [nav::Hold; 2],
     home: bool,
     title: Option<(u8, u8)>,
     read: Vec<u8>,
@@ -67,6 +69,7 @@ fn left_home(phone: &mut Phone) {
 
 static PHONE: Mutex<Phone> = Mutex::new(Phone {
     nav: nav::Nav::new(),
+    holds: [nav::Hold::new(); 2],
     home: false,
     title: None,
     read: Vec::new(),
@@ -379,9 +382,28 @@ fn poll(source: usize, down: u8) -> u8 {
     let mut phone = PHONE.lock().unwrap_or_else(|e| e.into_inner());
     let (title, home) = (phone.title, phone.home);
     let (hidden, moved) = phone.nav.poll(source, down, title, LAST, home);
+    let open = phone.nav.open;
+    let hold = &mut phone.holds[source];
+    let again = if open {
+        hold.poll(down, std::time::Instant::now())
+    } else {
+        *hold = nav::Hold::new();
+        0
+    };
+    let moved = match moved {
+        nav::Moved::Pressed(presses) => nav::Moved::Pressed(presses | again),
+        nav::Moved::No if again != 0 => nav::Moved::Pressed(again),
+        moved => moved,
+    };
     match moved {
         nav::Moved::Opened => open_or_close(session, &mut phone),
         nav::Moved::Pressed(presses) => {
+            // The keyboard's Enter, Esc and Backspace edit the search box themselves.
+            let presses = if source == nav::KEYBOARD && app::TYPING.load(Ordering::Acquire) {
+                presses & !(nav::ACCEPT | nav::BACK)
+            } else {
+                presses
+            };
             if app::pressed(session, presses) {
                 phone.nav.open = false;
                 open_or_close(session, &mut phone);

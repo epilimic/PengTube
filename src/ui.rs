@@ -202,8 +202,13 @@ impl App {
 
     /// One press of the arrows, accept, back, pause or turn, as `nav` bits.
     pub fn press(&mut self, press: u8) -> Action {
+        // While typing, accept sends the search and back leaves the box, as Enter and Esc do.
         if self.typing.is_some() {
-            return Action::None;
+            return match press {
+                nav::ACCEPT => self.key(VK_ENTER, false),
+                nav::BACK => self.key(VK_ESCAPE, false),
+                _ => Action::None,
+            };
         }
         if let Some(action) = self.control(press) {
             return action;
@@ -761,6 +766,31 @@ mod tests {
             (None, "penguinS !"),
             "escape keeps the search as it was"
         );
+    }
+
+    #[test]
+    fn a_sends_the_search_and_b_leaves_it_as_enter_and_esc_do() {
+        let cases = [
+            (
+                "A sends",
+                nav::ACCEPT,
+                Action::Search("penguinsx".into()),
+                "penguinsx",
+            ),
+            ("B leaves", nav::BACK, Action::Redraw, "penguins"),
+        ];
+        for (name, press, want, query) in cases {
+            let mut app = app_with(3);
+            app.spot = SEARCH_SPOT;
+            app.press(nav::ACCEPT);
+            app.key(b'X', false);
+            assert_eq!(app.press(press), want, "{name}");
+            assert_eq!(
+                (app.typing.as_deref(), app.query.as_str()),
+                (None, query),
+                "{name}: the box is left"
+            );
+        }
     }
 
     #[test]
