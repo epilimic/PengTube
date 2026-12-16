@@ -11,7 +11,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use pengvin_mod::session::Session;
+use pengvin_mod::{Host, LogLevel};
 
 use crate::ui::{RED, SCREEN, VIDEO, VIDEO_AT};
 use crate::{home, launch};
@@ -107,15 +107,17 @@ impl Player {
                     _ if flags.stopped() => {}
                     Ok(true) => ended(),
                     Ok(false) => {}
-                    Err(e) => session
-                        .host
-                        .log(&format!("PengTube: cannot play {what}: {e}")),
+                    Err(e) => session.log(
+                        LogLevel::Info,
+                        &format!("PengTube: cannot play {what}: {e}"),
+                    ),
                 }
             });
         if let (Err(e), Some(session)) = (spawned, crate::session()) {
-            session
-                .host
-                .log(&format!("PengTube: cannot start the player: {e}"));
+            session.log(
+                LogLevel::Info,
+                &format!("PengTube: cannot start the player: {e}"),
+            );
         }
         player
     }
@@ -131,7 +133,7 @@ fn log_lines(name: &'static str, from: File, most: usize) -> std::thread::JoinHa
         let lines = BufReader::new(from).lines().map_while(Result::ok);
         for (n, line) in lines.enumerate() {
             if n < most {
-                session.host.log(&format!("PengTube: {name}: {line}"));
+                session.log(LogLevel::Info, &format!("PengTube: {name}: {line}"));
             }
         }
     })
@@ -139,7 +141,7 @@ fn log_lines(name: &'static str, from: File, most: usize) -> std::thread::JoinHa
 
 /// Plays `what` until it ends or is stopped. Whether any of it played.
 fn play(
-    session: &'static Session,
+    session: &'static Host,
     screen: u64,
     what: &str,
     length: Option<f64>,
@@ -153,7 +155,7 @@ fn play(
     } else {
         format!("ytsearch1:{what}")
     };
-    session.host.log(&format!("PengTube: playing {target}"));
+    session.log(LogLevel::Info, &format!("PengTube: playing {target}"));
     let fetch = [
         "-q",
         "--no-playlist",
@@ -231,11 +233,12 @@ fn read_ahead(mut from: File, size: usize, most: usize) -> Receiver<Vec<u8>> {
 }
 
 /// Copies the decoded sound into a mod audio stream, keeping [`AHEAD`] of it queued.
-fn feed_sound(session: &Session, from: Receiver<Vec<u8>>, clock: &Clock, flags: &Flags) {
-    let Some(stream) = session.streams.open(RATE, CHANNELS, 1.0) else {
-        session
-            .host
-            .log("PengTube: PengVIn gave no audio stream; playing without sound");
+fn feed_sound(session: &Host, from: Receiver<Vec<u8>>, clock: &Clock, flags: &Flags) {
+    let Some(stream) = session.audio().stream_open(RATE, CHANNELS, 1.0) else {
+        session.log(
+            LogLevel::Info,
+            "PengTube: PengVIn gave no audio stream; playing without sound",
+        );
         return;
     };
     *clock.stream.lock().unwrap_or_else(|e| e.into_inner()) = Some(stream);
@@ -255,11 +258,11 @@ fn feed_sound(session: &Session, from: Receiver<Vec<u8>>, clock: &Clock, flags: 
         );
         let mut rest = &samples[..];
         while !rest.is_empty() && !flags.stopped() {
-            if flags.paused() || session.streams.queued(stream) > ahead {
+            if flags.paused() || session.audio().stream_queued(stream) > ahead {
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
-            let took = session.streams.write(stream, rest);
+            let took = session.audio().stream_write(stream, rest);
             clock.written.fetch_add(took as u64, Ordering::AcqRel);
             clock
                 .started
@@ -273,15 +276,15 @@ fn feed_sound(session: &Session, from: Receiver<Vec<u8>>, clock: &Clock, flags: 
         }
     }
     // Let what is queued play out unless stopped.
-    while !flags.stopped() && session.streams.queued(stream) > 0 {
+    while !flags.stopped() && session.audio().stream_queued(stream) > 0 {
         std::thread::sleep(Duration::from_millis(20));
     }
-    session.streams.close(stream);
+    session.audio().stream_close(stream);
     *clock.stream.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Where the sound is, in seconds, or `None` before it starts.
-fn heard(session: &Session, clock: &Clock) -> Option<f64> {
+fn heard(session: &Host, clock: &Clock) -> Option<f64> {
     let stream = (*clock.stream.lock().unwrap_or_else(|e| e.into_inner()))?;
     clock
         .started
@@ -289,7 +292,7 @@ fn heard(session: &Session, clock: &Clock) -> Option<f64> {
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()?;
     let written = clock.written.load(Ordering::Acquire) as usize;
-    let played = written.saturating_sub(session.streams.queued(stream));
+    let played = written.saturating_sub(session.audio().stream_queued(stream));
     Some(played as f64 / (f64::from(RATE) * f64::from(CHANNELS)))
 }
 
@@ -297,7 +300,7 @@ fn heard(session: &Session, clock: &Clock) -> Option<f64> {
 /// at its place under the search with a bar of how much has played, or turned to fill the screen.
 /// How many frames came.
 fn show_pictures(
-    session: &Session,
+    session: &Host,
     screen: u64,
     from: Receiver<Vec<u8>>,
     length: Option<f64>,
@@ -318,7 +321,7 @@ fn show_pictures(
             let (width, height) = SCREEN;
             let rect = (0, 0, width, height);
             session
-                .screens
+                .screens()
                 .paint_when(screen, 0, rect, &turned, 0, &when, home::NEEDED);
         } else {
             let rect = (VIDEO_AT.0, VIDEO_AT.1, VIDEO.0, VIDEO.1);
@@ -332,11 +335,11 @@ fn show_pictures(
                 _ => frame,
             };
             session
-                .screens
+                .screens()
                 .paint_when(screen, 0, rect, frame, 0, &when, home::NEEDED);
         }
     };
-    let clear = || session.screens.paint(screen, 0, (0, 0, 1, 1), &[]);
+    let clear = || session.screens().paint(screen, 0, (0, 0, 1, 1), &[]);
     while !flags.stopped() {
         let Ok(frame) = from.recv() else {
             break;

@@ -1,7 +1,7 @@
 //! The phone's home screen: the points that tell it apart from the phone's other screens, the
 //! title's icon grid and its selection ring, and the spot PengTube's icon goes to.
 
-use pengvin_mod::session::ScreenPoint;
+use pengvin_mod::screens::ScreenPoint;
 
 use crate::art::Art;
 

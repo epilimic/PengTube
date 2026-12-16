@@ -4,7 +4,7 @@
 
 use std::os::fd::BorrowedFd;
 
-pub use pengvin_mod::session::Started;
+pub use pengvin_mod::programs::Started;
 
 /// Starts `program` with `args`, with the network if `network`, `input` as its input, and
 /// `extra` outputs past its errors.
@@ -17,7 +17,8 @@ pub fn run(
 ) -> Result<Started, String> {
     let session = crate::session().ok_or("PengTube has not loaded")?;
     let words = [&[program], args].concat();
-    (session.programs)
+    session
+        .programs()
         .start(&words, input, extra, network)
         .map_err(|e| format!("cannot start {program}: {e}"))
 }

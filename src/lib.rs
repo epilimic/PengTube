@@ -1,6 +1,6 @@
 //! PengTube: a YouTube app for the title's in-game phone, as a PengVIn mod.
 //!
-//! The library exports `pengvin_mod_v2` and nothing else. It hands PengVIn its icon for the
+//! The library exports `pengvin_mod_entry` and nothing else. It hands PengVIn its icon for the
 //! phone's home screen, to lay in the first free spot on frames that show that screen, and makes
 //! the icon the last stop of the title's icon carousel. Opening it and the player come in later
 //! steps.
@@ -16,16 +16,13 @@ mod player;
 mod steer;
 mod ui;
 
-use std::ffi::{CStr, c_char};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use pengvin_mod::Install;
-use pengvin_mod::session::{Init, Listeners, Pad, ScreenPaint, ScreenWatcher, Session};
-
-/// The oldest mod interface PengTube runs on: 2.7, the first with `Screens`.
-const MINOR: u16 = 8;
+use pengvin_mod::input::Pad;
+use pengvin_mod::screens::{ScreenPaint, ScreenWatcher};
+use pengvin_mod::{EntryFn, Host, HostApi, LogLevel, ModCallbacks};
 
 /// The watcher that reads the phone's screen and paints PengTube's icon, and the one that hides
 /// the title's ring while PengTube's icon is selected; 0 before they are registered.
@@ -87,50 +84,33 @@ static STEERING: AtomicU8 = AtomicU8::new(0);
 /// The keyboard's presses hidden from the title, as `nav` bits.
 static KEYS_HIDDEN: AtomicU8 = AtomicU8::new(0);
 const LAST: (u8, u8) = (home::ROWS - 1, home::COLUMNS - 1);
-/// The session table, kept for callbacks that run after initialization.
-struct Shared(Session);
+/// PengVIn's host table, kept for callbacks and PengTube's own threads.
+static SESSION: OnceLock<Host> = OnceLock::new();
 
-// SAFETY: PengVIn keeps every table and context in the session alive and thread-safe for the
-// process; the raw `data_dir` pointer is a nul-terminated path that is never written.
-unsafe impl Send for Shared {}
-// SAFETY: as above.
-unsafe impl Sync for Shared {}
-
-static SESSION: OnceLock<Shared> = OnceLock::new();
-
-/// The session table, for threads of PengTube's own.
-fn session() -> Option<&'static Session> {
-    SESSION.get().map(|Shared(session)| session)
+/// The host table, for threads of PengTube's own.
+fn session() -> Option<&'static Host> {
+    SESSION.get()
 }
 
-const _: Init = pengvin_mod_v2;
+const _: EntryFn = pengvin_mod_entry;
 
 /// # Safety
-/// PengVIn's call: a session table and listeners valid for the call.
+/// PengVIn's call: a host table that lives until after `shutdown`, and callbacks to fill.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pengvin_mod_v2(
-    session: &Session,
-    ini: *const c_char,
-    _install: &mut Install,
-    listeners: &mut Listeners,
+pub unsafe extern "C" fn pengvin_mod_entry(
+    host: *const HostApi,
+    callbacks: *mut ModCallbacks,
 ) -> bool {
-    if session.major != 2 || session.minor < MINOR {
-        session.host.log(&format!(
-            "PengTube: needs mod interface 2.{MINOR} or newer, this PengVIn has {}.{}",
-            session.major, session.minor
-        ));
+    // SAFETY: PengVIn's table; a host older than the screens and programs tables is refused.
+    let Some(session) = (unsafe { Host::from_raw(host) }) else {
+        return false;
+    };
+    if callbacks.is_null() {
         return false;
     }
-    let _ = SESSION.set(Shared(*session));
-    // SAFETY: PengVIn passes a nul-terminated path, or null.
-    let ini = (!ini.is_null()).then(|| unsafe { CStr::from_ptr(ini) });
-    let ini = ini.map(|p| PathBuf::from(p.to_string_lossy().as_ref()));
-    let beside = |suffix: &str| {
-        ini.as_ref().map(|ini| {
-            let stem = ini.file_stem().unwrap_or_default().to_string_lossy();
-            ini.with_file_name(format!("{stem}{suffix}.png"))
-        })
-    };
+    let session = SESSION.get_or_init(|| session);
+    let folder = Path::new(session.mod_dir());
+    let beside = |suffix: &str| Some(folder.join(format!("{}{suffix}.png", session.mod_id())));
     let icon_art = load_art(session, beside(""), "icon").map_or_else(art::built_in, |icon| {
         art::resize(&icon, art::SIZE.0, art::SIZE.1)
     });
@@ -158,61 +138,59 @@ pub unsafe extern "C" fn pengvin_mod_v2(
         on_read: read.then_some(on_read as _),
     };
     let handles = (
-        session.screens.watch(&watcher(true), 0),
-        session.screens.watch(&watcher(false), 0),
-        session.screens.watch(&watcher(false), 0),
-        session.screens.watch(&watcher(false), 0),
-        session.screens.watch(&watcher(false), 0),
+        session.screens().watch(&watcher(true), 0),
+        session.screens().watch(&watcher(false), 0),
+        session.screens().watch(&watcher(false), 0),
+        session.screens().watch(&watcher(false), 0),
+        session.screens().watch(&watcher(false), 0),
     );
     let (Some(icon), Some(cover), Some(pill), Some(app), Some(video)) = handles else {
-        session
-            .host
-            .log("PengTube: PengVIn refused to show the phone's screen");
+        session.log(
+            LogLevel::Info,
+            "PengTube: PengVIn refused to show the phone's screen",
+        );
         return true;
     };
     WATCHER.store(icon, Ordering::Release);
     COVER.store(cover, Ordering::Release);
     PILL.store(pill, Ordering::Release);
-    let saved = ini.as_ref().map_or_else(
-        || std::env::temp_dir().join("pengtube-state.txt"),
-        |ini| {
-            let stem = ini.file_stem().unwrap_or_default().to_string_lossy();
-            ini.with_file_name(format!("{stem}-state.txt"))
-        },
-    );
+    let saved = Path::new(session.data_dir()).join("state.txt");
     app::start(saved, app_art, pill_art.as_ref(), &icon_art, (app, video));
     let ringed = art::over(&icon_art, &ring_art);
     let _ = ART.set((icon_art, ringed, pill_art));
     if !paint_icon(session, false) {
-        session
-            .host
-            .log("PengTube: PengVIn refused the icon for the phone's home screen");
+        session.log(
+            LogLevel::Info,
+            "PengTube: PengVIn refused the icon for the phone's home screen",
+        );
     }
-    listeners.input.pad = Some(on_pad);
-    listeners.gamepad_mut = Some(on_gamepad);
-    listeners.tick = Some(on_tick);
-    listeners.input.keys = Some(on_keys);
-    listeners.input.captures = Some(captures);
-    listeners.shutdown = Some(shutdown);
-    session
-        .host
-        .log(concat!("PengTube ", env!("CARGO_PKG_VERSION"), ": loaded"));
+    // SAFETY: PengVIn hands a zeroed table to fill, for this call.
+    let callbacks = unsafe { &mut *callbacks };
+    callbacks.tick = Some(on_tick);
+    callbacks.on_key = Some(on_key);
+    callbacks.on_gamepad = Some(on_pad_state);
+    callbacks.shutdown = Some(shutdown);
+    session.log(
+        LogLevel::Info,
+        concat!("PengTube ", env!("CARGO_PKG_VERSION"), ": loaded"),
+    );
     true
 }
 
 /// A picture the player put beside the mod, such as `<mod>.png` for the icon; `None` when there
 /// is none or it cannot be read, and the built-in one is used.
-fn load_art(session: &Session, path: Option<PathBuf>, what: &str) -> Option<art::Art> {
+fn load_art(session: &Host, path: Option<PathBuf>, what: &str) -> Option<art::Art> {
     let path = path.filter(|p| p.exists())?;
     match art::load(&path) {
         Ok(art) => {
-            session
-                .host
-                .log(&format!("PengTube: the {what} is {}", path.display()));
+            session.log(
+                LogLevel::Info,
+                &format!("PengTube: the {what} is {}", path.display()),
+            );
             Some(art)
         }
         Err(e) => {
-            session.host.log(&format!(
+            session.log(LogLevel::Info, &format!(
                 "PengTube: {} is not a picture PengTube can read ({e}), using the built-in {what}",
                 path.display()
             ));
@@ -223,7 +201,7 @@ fn load_art(session: &Session, path: Option<PathBuf>, what: &str) -> Option<art:
 
 /// Paints PengTube's icon, with the ring and the player's name pill when `selected`, on frames
 /// that show the home screen.
-fn paint_icon(session: &Session, selected: bool) -> bool {
+fn paint_icon(session: &Host, selected: bool) -> bool {
     let Some((plain, ringed, pill)) = ART.get() else {
         return false;
     };
@@ -232,7 +210,7 @@ fn paint_icon(session: &Session, selected: bool) -> bool {
         let rect = home::pill_rect(pill.width, pill.height);
         let rgba: &[u8] = if selected { &pill.rgba } else { &[] };
         let when = home::points();
-        let shown = session.screens.paint_when(
+        let shown = session.screens().paint_when(
             handle,
             0,
             rect,
@@ -244,14 +222,15 @@ fn paint_icon(session: &Session, selected: bool) -> bool {
         if selected && !shown {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
-                session
-                    .host
-                    .log("PengTube: the name pill does not fit on the phone's screen")
+                session.log(
+                    LogLevel::Info,
+                    "PengTube: the name pill does not fit on the phone's screen",
+                )
             });
         }
     }
     let art = if selected { ringed } else { plain };
-    session.screens.paint_when(
+    session.screens().paint_when(
         WATCHER.load(Ordering::Acquire),
         0,
         home::icon_rect(art.width, art.height),
@@ -264,7 +243,7 @@ fn paint_icon(session: &Session, selected: bool) -> bool {
 
 /// Paints what the selection calls for, if it changed: the ring on PengTube's icon and the
 /// title's ring hidden while PengTube's icon is selected, or neither.
-fn show(session: &Session, phone: &mut Phone) {
+fn show(session: &Host, phone: &mut Phone) {
     let selected = phone.nav.ours && phone.home;
     if selected != phone.painted {
         phone.painted = selected;
@@ -282,7 +261,7 @@ fn show(session: &Session, phone: &mut Phone) {
     match want {
         Some(spot) => {
             let (rect, rgba) = home::cover(&phone.read, spot);
-            session.screens.paint_when(
+            session.screens().paint_when(
                 cover,
                 0,
                 rect,
@@ -293,24 +272,24 @@ fn show(session: &Session, phone: &mut Phone) {
             );
         }
         None => {
-            session.screens.paint(cover, 0, (0, 0, 1, 1), &[]);
+            session.screens().paint(cover, 0, (0, 0, 1, 1), &[]);
         }
     }
 }
 
 /// Opens or closes PengTube's screen to match the selection: it shows while PengTube is open on
 /// the home screen.
-fn open_or_close(session: &Session, phone: &mut Phone) {
+fn open_or_close(session: &Host, phone: &mut Phone) {
     let open = phone.nav.open && phone.home;
     if open == phone.open {
         return;
     }
     phone.open = open;
     if open {
-        session.host.log("PengTube: opened");
+        session.log(LogLevel::Info, "PengTube: opened");
         app::opened(session);
     } else {
-        session.host.log("PengTube: closed");
+        session.log(LogLevel::Info, "PengTube: closed");
         app::closed(session);
     }
 }
@@ -318,7 +297,7 @@ fn open_or_close(session: &Session, phone: &mut Phone) {
 /// A read of the phone's screen: whether it shows the home screen, and where the title's
 /// selection is.
 unsafe extern "C" fn on_read(_user: usize, _screen: u64, rgba: *const u8, len: usize) {
-    let Some(Shared(session)) = SESSION.get() else {
+    let Some(session) = SESSION.get() else {
         return;
     };
     // SAFETY: PengVIn lends the read's pixels for this call.
@@ -347,20 +326,21 @@ unsafe extern "C" fn on_read(_user: usize, _screen: u64, rgba: *const u8, len: u
 
 /// Logs where the title's selection is seen each time that changes, 200 lines at most, with how
 /// many rays around each icon cross its ring: what finding it rests on, while that is being tuned.
-fn note_selection(session: &Session, title: Option<(u8, u8)>, read: &[u8]) {
+fn note_selection(session: &Host, title: Option<(u8, u8)>, read: &[u8]) {
     static LINES: AtomicU64 = AtomicU64::new(0);
     if LINES.fetch_add(1, Ordering::Relaxed) >= 200 {
         return;
     }
     let hits = home::ring_hits(read);
-    session.host.log(&format!(
-        "PengTube: the title's selection is {title:?}; ring hits by row {hits:?}"
-    ));
+    session.log(
+        LogLevel::Info,
+        &format!("PengTube: the title's selection is {title:?}; ring hits by row {hits:?}"),
+    );
 }
 
 /// One poll of `source`: the presses to hide from the title.
 fn poll(source: usize, down: u8) -> u8 {
-    let Some(Shared(session)) = SESSION.get() else {
+    let Some(session) = SESSION.get() else {
         return 0;
     };
     let mut phone = PHONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -423,16 +403,19 @@ const KEYS: [(u8, u8); 7] = [
 const PAD_SIDEWAYS: u32 = 0x100 | 0x200;
 
 /// A title frame: the next of the presses PengTube makes for the player, if it is making any.
-extern "C" fn on_tick(_frame: u32, _elapsed: f64, _player: bool) {
-    let Some(Shared(session)) = SESSION.get() else {
+unsafe extern "C" fn on_tick(_user: usize, _frame: u32, _elapsed: f64, _player: bool) {
+    let Some(session) = SESSION.get() else {
         return;
     };
+    // Held keys are polled every frame too, so a held key repeats.
+    on_keys(&held());
     let mut phone = PHONE.lock().unwrap_or_else(|e| e.into_inner());
     let unseen = phone.seen.is_none_or(|seen| seen.elapsed() > UNSEEN);
     if phone.home && unseen {
-        session
-            .host
-            .log("PengTube: the phone's screen is no longer drawn");
+        session.log(
+            LogLevel::Info,
+            "PengTube: the phone's screen is no longer drawn",
+        );
         left_home(&mut phone);
         show(session, &mut phone);
         open_or_close(session, &mut phone);
@@ -464,14 +447,26 @@ extern "C" fn on_tick(_frame: u32, _elapsed: f64, _player: bool) {
             .fold(0, |all, (bit, _)| all | bit);
         PAD_PRESSED.store(bits, Ordering::Release);
     } else if let Some(&(vk, _)) = KEYS.iter().find(|&&(_, p)| p == press) {
-        let input = session.input_v25;
-        (input.inject_key)(input.ctx, vk, down);
+        session.input_ext().inject_key(vk, down);
     }
+}
+
+/// A pad's state: PengTube's presses added, and the presses it keeps from the title.
+unsafe extern "C" fn on_pad_state(_user: usize, slot: u32, connected: bool, pad: *mut Pad) -> u32 {
+    // SAFETY: PengVIn lends the pad for this call.
+    let Some(pad) = (unsafe { pad.as_mut() }) else {
+        return 0;
+    };
+    let mut kept = on_gamepad(slot, connected, pad);
+    if connected && slot == 0 {
+        kept |= on_pad(pad.buttons);
+    }
+    kept
 }
 
 /// Adds PengTube's presses to a connected pad. While PengTube moves the title's selection the
 /// player's own left and right are taken out, or a press made in the meantime would move it on.
-extern "C" fn on_gamepad(_slot: u32, connected: bool, pad: &mut Pad) -> u32 {
+fn on_gamepad(_slot: u32, connected: bool, pad: &mut Pad) -> u32 {
     if connected {
         if STEERING.load(Ordering::Acquire) != 0 {
             pad.buttons &= !PAD_SIDEWAYS;
@@ -481,7 +476,7 @@ extern "C" fn on_gamepad(_slot: u32, connected: bool, pad: &mut Pad) -> u32 {
     0
 }
 
-extern "C" fn on_pad(buttons: u32, _left: f32, _right: f32) -> u32 {
+fn on_pad(buttons: u32) -> u32 {
     let buttons = if STEERING.load(Ordering::Acquire) != 0 {
         buttons & !PAD_SIDEWAYS
     } else {
@@ -498,13 +493,31 @@ extern "C" fn on_pad(buttons: u32, _left: f32, _right: f32) -> u32 {
         .fold(0, |all, (bit, _)| all | bit)
 }
 
-unsafe extern "C" fn on_keys(held: *const u8, len: usize) {
-    let held = if held.is_null() {
-        &[][..]
-    } else {
-        // SAFETY: PengVIn lends the held keys for this call.
-        unsafe { std::slice::from_raw_parts(held, len) }
-    };
+/// The keys held down, as key events left them.
+static DOWN: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+fn held() -> Vec<u8> {
+    DOWN.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// A key goes down or up: the keys held are polled, and whether the title is kept from it.
+unsafe extern "C" fn on_key(_user: usize, vk: u8, down: bool, _repeats: u16, _mods: u8) -> bool {
+    // The pad's own keys come only to mods that ask for them.
+    if (0xC3..=0xD2).contains(&vk) {
+        return false;
+    }
+    {
+        let mut held = DOWN.lock().unwrap_or_else(|e| e.into_inner());
+        held.retain(|&k| k != vk);
+        if down {
+            held.push(vk);
+        }
+    }
+    on_keys(&held());
+    captures(vk)
+}
+
+fn on_keys(held: &[u8]) {
     let down = KEYS
         .iter()
         .filter(|(vk, _)| held.contains(vk))
@@ -536,13 +549,13 @@ unsafe extern "C" fn on_keys(held: *const u8, len: usize) {
         return;
     }
     let shift = held.iter().any(|vk| matches!(vk, 0x10 | 0xa0 | 0xa1));
-    let Some(Shared(session)) = SESSION.get() else {
+    let Some(session) = SESSION.get() else {
         return;
     };
     app::keys(session, &pressed, shift, typing);
 }
 
-extern "C" fn captures(vk: u8) -> bool {
+fn captures(vk: u8) -> bool {
     // While the search box takes typing every key is PengTube's, and space and R while it is open.
     if app::TYPING.load(Ordering::Acquire)
         || (matches!(vk, ui::VK_SPACE | ui::VK_R) && app::SHOWN.load(Ordering::Acquire))
@@ -554,9 +567,9 @@ extern "C" fn captures(vk: u8) -> bool {
         .any(|&(key, press)| key == vk && hidden & press != 0)
 }
 
-extern "C" fn shutdown() {
-    if let Some(Shared(session)) = SESSION.get() {
-        session.host.log("PengTube: stopped");
+unsafe extern "C" fn shutdown(_user: usize) {
+    if let Some(session) = SESSION.get() {
+        session.log(LogLevel::Info, "PengTube: stopped");
     }
 }
 

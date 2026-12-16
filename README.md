@@ -14,8 +14,8 @@ The mod is `target/release/libpengtube.so`. Copy it into your PengVIn Mods folde
 
 ## Needs
 
-PengVIn with mod ABI 2.8, which adds screens and programs for mods (the `mods/screens` work, not
-yet merged).
+PengVIn with mod ABI v1.3, which adds screens and programs for mods (not yet merged: it builds on
+PengVIn's new mod loader). PengTube's log is `.pengvin/logs/libpengtube.log` in the Mods folder.
 
 [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) and `ffmpeg`, from your distribution's
 packages.

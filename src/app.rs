@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use pengvin_mod::session::Session;
+use pengvin_mod::{Host, LogLevel};
 
 use crate::art::{self, Art};
 use crate::ui::{self, Action, App};
@@ -149,7 +149,7 @@ fn save(app: &App) {
 }
 
 /// Paints the screen as it is now, if it shows.
-fn redraw(session: &Session, app: &App) {
+fn redraw(session: &Host, app: &App) {
     if !SHOWN.load(Ordering::Acquire) {
         return;
     }
@@ -159,7 +159,7 @@ fn redraw(session: &Session, app: &App) {
     let pill = PILL.get().and_then(Option::as_ref);
     let canvas = app.draw(backdrop, pill, ICON.get());
     let (width, height) = ui::SCREEN;
-    session.screens.paint_when(
+    session.screens().paint_when(
         SCREEN.load(Ordering::Acquire),
         0,
         (0, 0, width, height),
@@ -172,7 +172,7 @@ fn redraw(session: &Session, app: &App) {
 
 /// PengTube opened: its screen shows as it was left, the first time with a search under way, and
 /// a video paused by closing goes on.
-pub fn opened(session: &Session) {
+pub fn opened(session: &Host) {
     SHOWN.store(true, Ordering::Release);
     {
         let mut playing = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
@@ -196,7 +196,7 @@ pub fn opened(session: &Session) {
 }
 
 /// PengTube closed: its screen and the video go, and the video pauses unless it plays on.
-pub fn closed(session: &Session) {
+pub fn closed(session: &Host) {
     SHOWN.store(false, Ordering::Release);
     TYPING.store(false, Ordering::Release);
     let background = {
@@ -223,23 +223,28 @@ pub fn closed(session: &Session) {
         } else {
             "nothing plays"
         };
-        session.host.log(&format!(
-            "PengTube: background play is {}; {what}",
-            if background { "on" } else { "off" }
-        ));
+        session.log(
+            LogLevel::Info,
+            &format!(
+                "PengTube: background play is {}; {what}",
+                if background { "on" } else { "off" }
+            ),
+        );
     }
     let (x, y) = ui::VIDEO_AT;
     let (width, height) = ui::VIDEO;
     let video = VIDEO.load(Ordering::Acquire);
-    session.screens.paint(video, 0, (x, y, width, height), &[]);
     session
-        .screens
+        .screens()
+        .paint(video, 0, (x, y, width, height), &[]);
+    session
+        .screens()
         .paint(SCREEN.load(Ordering::Acquire), 0, (0, 0, 1, 1), &[]);
 }
 
 /// Presses of the arrows, accept and back while PengTube is open, as `nav` bits. Whether
 /// PengTube closed.
-pub fn pressed(session: &Session, presses: u8) -> bool {
+pub fn pressed(session: &Host, presses: u8) -> bool {
     let mut guard = lock();
     let Some(app) = guard.as_mut() else {
         return false;
@@ -259,7 +264,7 @@ pub fn pressed(session: &Session, presses: u8) -> bool {
 /// typing before this poll (`typing`), otherwise space pauses. Keys PengTube takes from the title
 /// as arrows and accept come through [`pressed`] too, and are not handled again here unless
 /// typing.
-pub fn keys(session: &Session, keys: &[u8], shift: bool, typing: bool) {
+pub fn keys(session: &Host, keys: &[u8], shift: bool, typing: bool) {
     let mut guard = lock();
     let Some(app) = guard.as_mut() else {
         return;
@@ -362,7 +367,7 @@ fn search(app: &mut App, query: String) {
             match found {
                 Ok(entries) => app.found(entries),
                 Err(e) => {
-                    session.host.log(&format!("PengTube: cannot search: {e}"));
+                    session.log(LogLevel::Info, &format!("PengTube: cannot search: {e}"));
                     app.found(Vec::new());
                     app.note = Some("Cannot search right now".to_string());
                 }
@@ -387,7 +392,7 @@ fn search(app: &mut App, query: String) {
             redraw(session, app);
         });
         if let Err(e) = shown {
-            session.host.log(&format!("PengTube: no thumbnails: {e}"));
+            session.log(LogLevel::Info, &format!("PengTube: no thumbnails: {e}"));
         }
     });
 }
