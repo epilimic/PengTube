@@ -21,6 +21,11 @@ const MINOR: u16 = 7;
 static WATCHER: AtomicU64 = AtomicU64::new(0);
 /// The screen PengTube's icon is painted on, 0 for none.
 static PAINTED: AtomicU64 = AtomicU64::new(0);
+/// The screen last read showing the home screen, and when. The title draws the phone's screen in
+/// passes and a read may catch one before the icons are drawn, so the home screen counts as gone
+/// only once no read has shown it for [`HOME_GONE`].
+static LAST_HOME: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+const HOME_GONE: Duration = Duration::from_millis(600);
 
 /// The session table, kept for callbacks that run after initialization.
 struct Shared(Session);
@@ -62,7 +67,7 @@ pub unsafe extern "C" fn pengvin_mod_v2(
         read_y,
         read_width,
         read_height,
-        read_every_ms: 100,
+        read_every_ms: 33,
         on_read: Some(on_read),
     };
     match session.screens.watch(&watcher, 0) {
@@ -89,17 +94,23 @@ unsafe extern "C" fn on_read(_user: usize, screen: u64, rgba: *const u8, len: us
     note(session, screen, read);
     let watcher = WATCHER.load(Ordering::Acquire);
     let (x, y, width, height) = home::ICON_AREA;
+    let now = Instant::now();
+    let mut last_home = LAST_HOME.lock().unwrap_or_else(|e| e.into_inner());
     if home::is_home(read) {
-        if session
-            .screens
-            .paint(watcher, screen, (x, y, width, height), &home::icon(read))
-            && PAINTED.swap(screen, Ordering::AcqRel) != screen
+        *last_home = Some((screen, now));
+        if PAINTED.load(Ordering::Acquire) != screen
+            && session
+                .screens
+                .paint(watcher, screen, (x, y, width, height), &home::icon(read))
         {
+            PAINTED.store(screen, Ordering::Release);
             session
                 .host
                 .log("PengTube: the icon is on the phone's home screen");
         }
-    } else if PAINTED.load(Ordering::Acquire) == screen {
+    } else if PAINTED.load(Ordering::Acquire) == screen
+        && last_home.is_none_or(|(s, at)| s != screen || now.duration_since(at) >= HOME_GONE)
+    {
         session
             .screens
             .paint(watcher, screen, (x, y, width, height), &[]);
@@ -107,20 +118,24 @@ unsafe extern "C" fn on_read(_user: usize, screen: u64, rgba: *const u8, len: us
     }
 }
 
-/// Logs the colour at the home screen's mark the first time each screen is read, and every 5 s
-/// after, for at most 8 screens: what tells the home screen apart, while that is being tuned.
+/// Logs the colour at the home screen's mark for the first 30 reads of each screen, then every 5 s,
+/// for at most 8 screens: what tells the home screen apart, while that is being tuned.
 fn note(session: &Session, screen: u64, read: &[u8]) {
-    static SEEN: Mutex<Vec<(u64, Instant)>> = Mutex::new(Vec::new());
+    static SEEN: Mutex<Vec<(u64, u32, Instant)>> = Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
-    let due = match seen.iter().position(|(s, _)| *s == screen) {
-        Some(i) if now.duration_since(seen[i].1) >= Duration::from_secs(5) => {
-            seen[i].1 = now;
-            true
+    let due = match seen.iter().position(|(s, _, _)| *s == screen) {
+        Some(i) => {
+            let (_, count, at) = &mut seen[i];
+            *count += 1;
+            let due = *count <= 30 || now.duration_since(*at) >= Duration::from_secs(5);
+            if due {
+                *at = now;
+            }
+            due
         }
-        Some(_) => false,
         None if seen.len() < 8 => {
-            seen.push((screen, now));
+            seen.push((screen, 1, now));
             true
         }
         None => false,
