@@ -188,7 +188,10 @@ fn show(session: &Session, phone: &mut Phone) {
         phone.painted = selected;
         paint_icon(session, selected);
     }
-    let want = phone.title.filter(|_| selected);
+    // The cover stays while PengTube moves the title's selection behind it.
+    let want = phone
+        .title
+        .filter(|_| phone.home && (selected || phone.steer.is_some()));
     if want == phone.covered {
         return;
     }
@@ -227,10 +230,11 @@ unsafe extern "C" fn on_read(_user: usize, _screen: u64, rgba: *const u8, len: u
         phone.nav.ours = false;
     } else {
         // A press can select PengTube's icon before a read shows where the title's selection
-        // went, so reads go on correcting it; while PengTube's icon is selected a read that shows
-        // no ring keeps the last one seen.
+        // went, so reads go on correcting it; while PengTube's icon is selected or the selection
+        // moves behind the cover, a read that shows no ring keeps the last one seen.
         let title = home::selected(read);
-        if title != phone.title && (title.is_some() || !phone.painted) {
+        let hidden = phone.painted || phone.steer.is_some();
+        if title != phone.title && (title.is_some() || !hidden) {
             note_selection(session, title, read);
             phone.title = title;
             phone.read.clear();
@@ -267,18 +271,32 @@ fn poll(source: usize, down: u8) -> u8 {
                 .host
                 .log("PengTube: selected; opening comes in a later step");
         }
-        nav::Moved::Out(press @ (nav::UP | nav::LEFT)) => {
-            // Up lands on the last row's first icon and left on its last, as the carousel would.
-            let target = if press == nav::UP { 0 } else { LAST.1 };
-            phone.steer = title
-                .filter(|&(row, _)| row == LAST.0)
-                .and_then(|(_, column)| steer::Steer::toward(source, column, target));
-            STEERING.store(u8::from(phone.steer.is_some()), Ordering::Release);
+        // Up from PengTube's icon lands on the last row's first icon, so the title's selection
+        // goes there behind the cover as soon as PengTube's icon is selected; left lands on the
+        // row's last icon, and the cover stays until the selection is there.
+        nav::Moved::In => steer_to(&mut phone, source, 0),
+        nav::Moved::Out(nav::LEFT) => steer_to(&mut phone, source, LAST.1),
+        nav::Moved::Out(0) => {
+            phone.steer = None;
+            PAD_PRESSED.store(0, Ordering::Release);
+            STEERING.store(0, Ordering::Release);
         }
         _ => {}
     }
     show(session, &mut phone);
     hidden
+}
+
+/// Starts moving the title's selection along its last row to `column`.
+fn steer_to(phone: &mut Phone, source: usize, column: u8) {
+    let from = phone
+        .title
+        .filter(|&(row, _)| row == LAST.0)
+        .map(|(_, column)| column);
+    if let Some(from) = from {
+        phone.steer = steer::Steer::toward(source, from, column);
+        STEERING.store(u8::from(phone.steer.is_some()), Ordering::Release);
+    }
 }
 
 /// The pad's buttons as `nav` presses, and back.
@@ -323,6 +341,7 @@ extern "C" fn on_tick(_frame: u32, _elapsed: f64, _player: bool) {
             phone.steer = None;
             PAD_PRESSED.store(0, Ordering::Release);
             STEERING.store(0, Ordering::Release);
+            show(session, &mut phone);
             return;
         }
     };

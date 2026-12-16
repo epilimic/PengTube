@@ -186,8 +186,10 @@ pub fn ringed(art: &Art) -> Art {
     }
 }
 
-/// Pixels to lay over the title's ring around its icon at `spot`, from a read that shows it.
-/// `(rect, rgba)`. Each of many rays out from the icon finds where the ring starts and ends on it,
+/// Pixels to lay over the ring bands of every icon in the row of `spot`, the icon the title's
+/// ring is around in `read`. `(rect, rgba)`. Around the other icons the band is the read itself,
+/// which shows them without a ring, so the title's ring stays hidden while it moves along the row.
+/// Around `spot`, each of many rays out from the icon finds where the ring starts and ends on it,
 /// and the cover runs across that span from the picture just inside the ring to the picture just
 /// outside it, so a ring a little off the grid is covered all the same.
 pub fn cover(read: &[u8], spot: (u8, u8)) -> ((u32, u32, u32, u32), Vec<u8>) {
@@ -197,17 +199,30 @@ pub fn cover(read: &[u8], spot: (u8, u8)) -> ((u32, u32, u32, u32), Vec<u8>) {
     let rays: Vec<_> = (0..RAYS)
         .map(|k| ring_span(read, c, k as f32 / RAYS as f32, (from, to)))
         .collect();
-    let reach = to + 3.0;
-    let x0 = (c.0 - ICON_RADII.0 - reach).floor();
-    let y0 = (c.1 - ICON_RADII.1 - reach).floor();
-    let width = (2.0 * (ICON_RADII.0 + reach)).ceil() as u32;
-    let height = (2.0 * (ICON_RADII.1 + reach)).ceil() as u32;
     let (a, b) = ICON_RADII;
+    let reach = to + 3.0;
+    let (first, last) = (centre((spot.0, 0)), centre((spot.0, COLUMNS - 1)));
+    let x0 = (first.0 - a - reach).floor();
+    let y0 = (first.1 - b - reach).floor();
+    let width = (last.0 + a + reach).ceil() as u32 - x0 as u32;
+    let height = (2.0 * (b + reach)).ceil() as u32;
     let mut rgba = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height {
         for x in 0..width {
-            let (dx, dy) = (x0 + x as f32 + 0.5 - c.0, y0 + y as f32 + 0.5 - c.1);
+            let (px, py) = (x0 + x as f32 + 0.5, y0 + y as f32 + 0.5);
+            let column = ((px - FIRST_ICON.0) / COLUMN_STEP)
+                .round()
+                .clamp(0.0, f32::from(COLUMNS - 1));
+            let here = (spot.0, column as u8);
+            let c = centre(here);
+            let (dx, dy) = (px - c.0, py - c.1);
             let off = beyond((dx, dy), (a, b));
+            if here != spot {
+                let band = (1.0..=to).contains(&off);
+                let pixel = at(read, px, py).filter(|_| band).unwrap_or([0; 4]);
+                rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], if band { 255 } else { 0 }]);
+                continue;
+            }
             let along = (dy / (b + off)).atan2(dx / (a + off)) / std::f32::consts::TAU;
             let k = (along.rem_euclid(1.0) * RAYS as f32).round() as usize % RAYS;
             let Some((start, end, inner, outer)) = rays[k] else {
@@ -395,7 +410,7 @@ mod tests {
     }
 
     #[test]
-    fn the_cover_hides_every_pixel_of_the_title_s_ring_and_leaves_the_rest() {
+    fn the_cover_hides_the_title_s_ring_wherever_it_goes_along_the_row_and_leaves_the_icons() {
         let spot = (1, 2);
         let [r, g, b] = BACKGROUND;
         let shifts = [(0.0, 0.0), (2.0, 0.0), (-2.0, 1.0), (0.0, -2.0)];
@@ -410,11 +425,17 @@ mod tests {
                     let i = ((y * width + x) * 4) as usize;
                     let laid = [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]];
                     let under = picture(sx, sy);
+                    let column = ((sx - FIRST_ICON.0) / COLUMN_STEP).round() as u8;
+                    let off = outside((spot.0, column), sx, sy);
                     if under == RING {
                         ring += 1;
                         assert_eq!(laid, [r, g, b, 255], "{shift:?}: on the ring at {sx}, {sy}");
                     } else if under == HOME_COLOUR {
                         assert_eq!(laid[3], 0, "{shift:?}: on the icon at {sx}, {sy}");
+                    } else if column != spot.1 && (2.0..RING_GAP + RING_WIDTH + 3.0).contains(&off)
+                    {
+                        let [r, g, b] = under;
+                        assert_eq!(laid, [r, g, b, 255], "{shift:?}: around icon {column}");
                     }
                 }
             }
