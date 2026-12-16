@@ -38,6 +38,11 @@ pub fn mark(read: &[u8]) -> Option<[u8; 4]> {
     at(read, HOME_MARK.0, HOME_MARK.1)
 }
 
+/// The pixel at the centre of the first icon, if the read covers it.
+pub fn centre(read: &[u8]) -> Option<[u8; 4]> {
+    at(read, FIRST_ICON.0 as u32, FIRST_ICON.1 as u32)
+}
+
 /// Whether the read region shows the home screen: a 5x5 patch around the mark has its colour.
 pub fn is_home(read: &[u8]) -> bool {
     let (mx, my) = HOME_MARK;

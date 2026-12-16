@@ -118,33 +118,36 @@ unsafe extern "C" fn on_read(_user: usize, screen: u64, rgba: *const u8, len: us
     }
 }
 
-/// Logs the colour at the home screen's mark for the first 30 reads of each screen, then every 5 s,
-/// for at most 8 screens: what tells the home screen apart, while that is being tuned.
+/// Logs the colours at the home screen's mark and at the first icon's centre each time they
+/// change on a screen, 300 lines at most: what tells the home screen apart, while that is tuned.
 fn note(session: &Session, screen: u64, read: &[u8]) {
-    static SEEN: Mutex<Vec<(u64, u32, Instant)>> = Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    let due = match seen.iter().position(|(s, _, _)| *s == screen) {
-        Some(i) => {
-            let (_, count, at) = &mut seen[i];
-            *count += 1;
-            let due = *count <= 30 || now.duration_since(*at) >= Duration::from_secs(5);
-            if due {
-                *at = now;
-            }
-            due
-        }
-        None if seen.len() < 8 => {
-            seen.push((screen, 1, now));
+    /// Lines written, and each screen's last colours.
+    type Seen = (u32, Vec<(u64, [u8; 6])>);
+    static LAST: Mutex<Seen> = Mutex::new((0, Vec::new()));
+    let [r, g, b, _] = home::mark(read).unwrap_or_default();
+    let [cr, cg, cb, _] = home::centre(read).unwrap_or_default();
+    // Changes under 8 in a channel are the picture's own noise, not a new screen.
+    let seen = [r, g, b, cr, cg, cb].map(|c| c / 8);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let (lines, screens) = &mut *last;
+    let known = screens.iter_mut().find(|(s, _)| *s == screen);
+    let changed = match known {
+        Some((_, before)) if *before == seen => false,
+        Some((_, before)) => {
+            *before = seen;
             true
         }
-        None => false,
+        None => {
+            screens.push((screen, seen));
+            true
+        }
     };
-    if due {
-        let [r, g, b, _] = home::mark(read).unwrap_or_default();
+    if changed && *lines < 300 {
+        *lines += 1;
         let home = home::is_home(read);
         session.host.log(&format!(
-            "PengTube: screen {screen:#x}: mark #{r:02x}{g:02x}{b:02x}, home {home}"
+            "PengTube: screen {screen:#x}: mark #{r:02x}{g:02x}{b:02x}, \
+             icon centre #{cr:02x}{cg:02x}{cb:02x}, home {home}"
         ));
     }
 }
