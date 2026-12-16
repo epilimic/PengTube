@@ -4,13 +4,18 @@
 /// The phone's screen, in pixels.
 pub const SCREEN: (u32, u32) = (512, 1024);
 
-/// The region read back from the screen: for now all of it, while what tells the home screen apart
-/// is being tuned. `(x, y, width, height)`.
-pub const READ: (u32, u32, u32, u32) = (0, 0, 512, 1024);
+/// The region read back from the screen: it holds the home screen's top-left icon, which tells
+/// the home screen apart, and the spot PengTube's icon goes to. `(x, y, width, height)`.
+pub const READ: (u32, u32, u32, u32) = (40, 320, 120, 460);
 
-/// Where the home screen's top-left icon has a known colour, and the colour.
-const HOME_MARK: (u32, u32) = (99, 350);
+/// The colour of the home screen's top-left icon, around the white symbol in its middle.
 const HOME_COLOUR: [u8; 3] = [0x27, 0xb6, 0xd5];
+/// The home screen shows when at least this many of the [`POINTS`] around that icon have its
+/// colour: the symbol may cover a few of them.
+const HOME_POINTS: usize = 5;
+const POINTS: usize = 8;
+/// How far out from the icon's centre the points lie, as a share of its radii: inside its edge.
+const POINT_REACH: f32 = 0.85;
 /// How far each channel may stray from the colour (the picture is not exactly the same each frame).
 const TOLERANCE: u8 = 24;
 
@@ -33,25 +38,23 @@ fn at(read: &[u8], x: u32, y: u32) -> Option<[u8; 4]> {
     read.get(i..i + 4).map(|p| [p[0], p[1], p[2], p[3]])
 }
 
-/// The pixel at the home screen's mark, if the read covers it.
-pub fn mark(read: &[u8]) -> Option<[u8; 4]> {
-    at(read, HOME_MARK.0, HOME_MARK.1)
-}
-
-/// The pixel at the centre of the first icon, if the read covers it.
-pub fn centre(read: &[u8]) -> Option<[u8; 4]> {
-    at(read, FIRST_ICON.0 as u32, FIRST_ICON.1 as u32)
-}
-
-/// Whether the read region shows the home screen: a 5x5 patch around the mark has its colour.
-pub fn is_home(read: &[u8]) -> bool {
-    let (mx, my) = HOME_MARK;
-    (my - 2..=my + 2).all(|y| {
-        (mx - 2..=mx + 2).all(|x| {
-            at(read, x, y)
+/// How many of the points around the top-left icon have its colour, out of [`POINTS`].
+pub fn home_points(read: &[u8]) -> usize {
+    let (a, b) = ICON_RADII;
+    (0..POINTS)
+        .filter(|&k| {
+            let angle = k as f32 * std::f32::consts::TAU / POINTS as f32;
+            let x = FIRST_ICON.0 + angle.cos() * a * POINT_REACH;
+            let y = FIRST_ICON.1 + angle.sin() * b * POINT_REACH;
+            at(read, x.round() as u32, y.round() as u32)
                 .is_some_and(|p| (0..3).all(|c| p[c].abs_diff(HOME_COLOUR[c]) <= TOLERANCE))
         })
-    })
+        .count()
+}
+
+/// Whether the read region shows the home screen.
+pub fn is_home(read: &[u8]) -> bool {
+    home_points(read) >= HOME_POINTS
 }
 
 /// The icon's pixel at `(x, y)` of the screen, over `under`: a red ellipse with a white play
@@ -97,31 +100,66 @@ pub fn icon(read: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    /// A read region of one colour, with `mark` painted over the home-screen patch.
-    fn region(fill: [u8; 4], mark: Option<[u8; 4]>) -> Vec<u8> {
+    /// The read region with each pixel's colour from `paint(x, y)`, in screen pixels.
+    fn region(paint: impl Fn(f32, f32) -> [u8; 4]) -> Vec<u8> {
         let (rx, ry, rw, rh) = READ;
         let mut out = Vec::new();
         for y in ry..ry + rh {
             for x in rx..rx + rw {
-                let near = x.abs_diff(HOME_MARK.0) <= 2 && y.abs_diff(HOME_MARK.1) <= 2;
-                out.extend_from_slice(&mark.filter(|_| near).unwrap_or(fill));
+                out.extend_from_slice(&paint(x as f32 + 0.5, y as f32 + 0.5));
             }
         }
         out
     }
 
+    /// Where `(x, y)` lies in the top-left icon: 0 at its centre, 1 on its edge.
+    fn reach(x: f32, y: f32) -> f32 {
+        let (dx, dy) = (x - FIRST_ICON.0, y - FIRST_ICON.1);
+        ((dx / ICON_RADII.0).powi(2) + (dy / ICON_RADII.1).powi(2)).sqrt()
+    }
+
     #[test]
-    fn the_home_screen_is_known_by_its_mark_colour() {
+    fn the_home_screen_is_known_by_its_first_icon_s_colour_around_its_symbol() {
         let [r, g, b] = HOME_COLOUR;
+        let (blue, white, dark) = ([r, g, b, 255], [255; 4], [20, 20, 20, 255]);
+        let near = [r + 20, g - 20, b, 255];
+        let icon = |inside: [u8; 4], symbol: &dyn Fn(f32, f32) -> bool| {
+            region(move |x, y| match reach(x, y) {
+                d if d >= 1.0 => dark,
+                _ if symbol(x, y) => white,
+                _ => inside,
+            })
+        };
         let cases = [
-            ("the colour", Some([r, g, b, 255]), true),
-            ("within tolerance", Some([r + 20, g - 20, b, 255]), true),
-            ("past tolerance", Some([r + 30, g, b, 255]), false),
-            ("another colour", Some([200, 40, 40, 255]), false),
-            ("no mark", None, false),
+            (
+                "a symbol in the middle",
+                icon(blue, &|x, y| reach(x, y) < 0.6),
+                true,
+            ),
+            (
+                "near the colour",
+                icon(near, &|x, y| reach(x, y) < 0.6),
+                true,
+            ),
+            (
+                "a symbol over three points",
+                icon(blue, &|x, _| x > FIRST_ICON.0 + 20.0),
+                true,
+            ),
+            (
+                "a symbol over half the icon",
+                icon(blue, &|x, _| x > FIRST_ICON.0 - 1.0),
+                false,
+            ),
+            (
+                "another colour",
+                icon([200, 40, 40, 255], &|_, _| false),
+                false,
+            ),
+            ("a blank screen", region(|_, _| white), false),
         ];
-        for (name, mark, home) in cases {
-            assert_eq!(is_home(&region([10, 10, 10, 255], mark)), home, "{name}");
+        for (name, read, home) in cases {
+            assert_eq!(is_home(&read), home, "{name}");
         }
         assert!(!is_home(&[]), "a short read");
     }
@@ -129,7 +167,7 @@ mod tests {
     #[test]
     fn the_icon_keeps_the_picture_around_it_and_is_red_with_a_white_middle() {
         let under = [1, 2, 3, 255];
-        let painted = icon(&region(under, None));
+        let painted = icon(&region(|_, _| under));
         let (ax, ay, aw, _) = ICON_AREA;
         let px = |x: u32, y: u32| {
             let i = (((y - ay) * aw + (x - ax)) * 4) as usize;

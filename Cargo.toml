@@ -12,7 +12,6 @@ crate-type = ["cdylib"]
 
 [dependencies]
 pengvin-mod = { git = "https://github.com/lobomfz/PengVIn", package = "pengvin-mod" }
-png = "0.17"
 
 [profile.release]
 panic = "abort"
