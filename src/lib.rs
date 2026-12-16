@@ -308,10 +308,8 @@ fn poll(source: usize, down: u8) -> u8 {
                 .log("PengTube: selected; opening comes in a later step");
         }
         // Up from PengTube's icon lands on the last row's first icon, so the title's selection
-        // goes there behind the cover as soon as PengTube's icon is selected; left lands on the
-        // row's last icon, and the cover stays until the selection is there.
+        // goes there behind the cover as soon as PengTube's icon is selected.
         nav::Moved::In => steer_to(&mut phone, source, 0),
-        nav::Moved::Out(nav::LEFT) => steer_to(&mut phone, source, LAST.1),
         nav::Moved::Out(0) => {
             phone.steer = None;
             PAD_PRESSED.store(0, Ordering::Release);

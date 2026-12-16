@@ -1,6 +1,6 @@
 //! Moving the title's own selection along its last row by pressing left or right for the player,
-//! one title frame at a time: leaving PengTube's icon by up lands on the row's first icon, and by
-//! left on its last, as the title's carousel would.
+//! one title frame at a time and behind a cover: while PengTube's icon is selected the title's
+//! selection waits on the row's first icon, where up from PengTube's icon lands.
 
 use crate::nav::{LEFT, RIGHT};
 

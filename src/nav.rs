@@ -1,5 +1,6 @@
 //! Moving between the title's icons and PengTube's: the title's carousel ends at the last icon of
-//! its last row, and PengTube's icon becomes the next one. Presses that move to, on or away from
+//! its last row, and PengTube's icon becomes the next one; up is the only way back to the title's
+//! icons. Presses that move to, on or away from
 //! PengTube's icon are hidden from the title until they are let go, so its own selection stays
 //! where it was.
 
@@ -33,7 +34,7 @@ pub struct Nav {
 pub enum Moved {
     No,
     In,
-    /// Away from PengTube's icon by this press, or 0 when the home screen went.
+    /// Away from PengTube's icon by up, or 0 when the home screen went.
     Out(u8),
     Accepted,
 }
@@ -72,7 +73,7 @@ impl Nav {
             }
             if self.ours {
                 s.hidden |= press;
-                if press & (UP | LEFT) != 0 {
+                if press == UP {
                     self.ours = false;
                     moved = Moved::Out(press);
                 } else if press == ACCEPT {
@@ -176,12 +177,12 @@ mod tests {
                 false,
             ),
             (
-                "left from PengTube's icon",
+                "left on PengTube's icon",
                 true,
                 LEFT,
                 Some(LAST),
-                (LEFT, Moved::Out(LEFT)),
-                false,
+                (LEFT, Moved::No),
+                true,
             ),
             (
                 "down on PengTube's icon",
