@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use pengvin_mod::session::Session;
 
-use crate::ui::{VIDEO, VIDEO_AT};
+use crate::ui::{SCREEN, VIDEO, VIDEO_AT};
 use crate::{home, launch};
 
 /// Frames a second.
@@ -34,6 +34,7 @@ pub struct Player {
     stop: Arc<AtomicBool>,
     pub paused: Arc<AtomicBool>,
     pub shown: Arc<AtomicBool>,
+    pub turned: Arc<AtomicBool>,
 }
 
 impl Drop for Player {
@@ -48,6 +49,7 @@ struct Flags {
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     shown: Arc<AtomicBool>,
+    turned: Arc<AtomicBool>,
 }
 
 impl Flags {
@@ -57,6 +59,10 @@ impl Flags {
 
     fn paused(&self) -> bool {
         self.paused.load(Ordering::Acquire)
+    }
+
+    fn turned(&self) -> bool {
+        self.turned.load(Ordering::Acquire)
     }
 }
 
@@ -68,17 +74,20 @@ struct Clock {
 }
 
 impl Player {
-    /// Starts playing `what`: a file, a link, or words to search for. `screen` paints the picture.
-    pub fn start(screen: u64, what: String) -> Player {
+    /// Starts playing `what`: a file, a link, or words to search for. `screen` paints the picture,
+    /// `turned` to fill the screen.
+    pub fn start(screen: u64, what: String, turned: bool) -> Player {
         let player = Player {
             stop: Arc::new(AtomicBool::new(false)),
             paused: Arc::new(AtomicBool::new(false)),
             shown: Arc::new(AtomicBool::new(true)),
+            turned: Arc::new(AtomicBool::new(turned)),
         };
         let flags = Flags {
             stop: Arc::clone(&player.stop),
             paused: Arc::clone(&player.paused),
             shown: Arc::clone(&player.shown),
+            turned: Arc::clone(&player.turned),
         };
         let spawned = std::thread::Builder::new()
             .name("pengtube-player".into())
@@ -266,7 +275,8 @@ fn heard(session: &Session, clock: &Clock) -> Option<f64> {
     Some(played as f64 / (f64::from(RATE) * f64::from(CHANNELS)))
 }
 
-/// Paints each decoded frame when the sound reaches it, skipping frames that are already late.
+/// Paints each decoded frame when the sound reaches it, skipping frames that are already late:
+/// at its place under the search, or turned to fill the screen.
 fn show_pictures(
     session: &Session,
     screen: u64,
@@ -274,12 +284,29 @@ fn show_pictures(
     clock: &Clock,
     flags: &Flags,
 ) {
-    let (width, height) = VIDEO;
-    let rect = (VIDEO_AT.0, VIDEO_AT.1, width, height);
     let when = home::points();
     let begun = Instant::now();
     let mut index = 0u64;
     let mut painted = false;
+    let mut turned = Vec::new();
+    // The frame on the screen, and whether it was painted turned.
+    let mut last: Option<(Vec<u8>, bool)> = None;
+    let mut paint = |frame: &[u8], turn: bool| {
+        if turn {
+            turn_to_fill(frame, VIDEO, &mut turned);
+            let (width, height) = SCREEN;
+            let rect = (0, 0, width, height);
+            session
+                .screens
+                .paint_when(screen, 0, rect, &turned, 0, &when, home::NEEDED);
+        } else {
+            let rect = (VIDEO_AT.0, VIDEO_AT.1, VIDEO.0, VIDEO.1);
+            session
+                .screens
+                .paint_when(screen, 0, rect, frame, 0, &when, home::NEEDED);
+        }
+    };
+    let clear = || session.screens.paint(screen, 0, (0, 0, 1, 1), &[]);
     while !flags.stopped() {
         let Ok(frame) = from.recv() else {
             break;
@@ -291,6 +318,15 @@ fn show_pictures(
                 break;
             }
             if flags.paused() {
+                // Turning while paused turns the frame on the screen.
+                let turn = flags.turned();
+                if let Some((frame, was)) = last.as_mut()
+                    && *was != turn
+                    && painted
+                {
+                    paint(frame, turn);
+                    *was = turn;
+                }
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             }
@@ -307,15 +343,101 @@ fn show_pictures(
         let late = heard(session, clock).is_some_and(|now| now - due > 2.0 / f64::from(FPS));
         let shown = flags.shown.load(Ordering::Acquire);
         if shown && !late {
-            session
-                .screens
-                .paint_when(screen, 0, rect, &frame, 0, &when, home::NEEDED);
+            let turn = flags.turned();
+            paint(&frame, turn);
+            last = Some((frame, turn));
             painted = true;
         } else if !shown && painted {
-            session.screens.paint(screen, 0, rect, &[]);
+            clear();
             painted = false;
         }
     }
     // A frame painted after PengTube closed would stay; the last word is to paint nothing.
-    session.screens.paint(screen, 0, rect, &[]);
+    clear();
+}
+
+/// `frame`, `size` pixels as the phone shows them at 16:9, turned a quarter to the right so its
+/// top runs down the screen's right edge, and stretched over the whole screen into `out`.
+fn turn_to_fill(frame: &[u8], size: (u32, u32), out: &mut Vec<u8>) {
+    let (width, height) = (size.0 as usize, size.1 as usize);
+    let (screen_width, screen_height) = (SCREEN.0 as usize, SCREEN.1 as usize);
+    out.resize(screen_width * screen_height * 4, 0);
+    let at = |x: usize, y: usize| {
+        let i = (y.min(height - 1) * width + x.min(width - 1)) * 4;
+        &frame[i..i + 4]
+    };
+    for sy in 0..screen_height {
+        // Down the screen is along the frame, left to right.
+        let fx = (sy as f32 + 0.5) * width as f32 / screen_height as f32 - 0.5;
+        let (x0, tx) = (fx.max(0.0).floor() as usize, fx.max(0.0).fract());
+        for sx in 0..screen_width {
+            // Leftward on the screen is down the frame.
+            let fy = (screen_width - 1 - sx) as f32 + 0.5;
+            let fy = fy * height as f32 / screen_width as f32 - 0.5;
+            let (y0, ty) = (fy.max(0.0).floor() as usize, fy.max(0.0).fract());
+            let o = (sy * screen_width + sx) * 4;
+            for c in 0..4 {
+                let top = f32::from(at(x0, y0)[c]) * (1.0 - tx) + f32::from(at(x0 + 1, y0)[c]) * tx;
+                let bottom = f32::from(at(x0, y0 + 1)[c]) * (1.0 - tx)
+                    + f32::from(at(x0 + 1, y0 + 1)[c]) * tx;
+                out[o + c] = (top * (1.0 - ty) + bottom * ty).round() as u8;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_turned_frame_fills_the_screen_with_its_top_down_the_right_edge() {
+        let (width, height) = (8u32, 4u32);
+        let mut frame = vec![0u8; (width * height * 4) as usize];
+        let mut mark = |x: u32, y: u32, colour: [u8; 4]| {
+            let i = ((y * width + x) * 4) as usize;
+            frame[i..i + 4].copy_from_slice(&colour);
+        };
+        let (red, green, blue, white) = (
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 255, 255],
+        );
+        mark(0, 0, red);
+        mark(width - 1, 0, green);
+        mark(0, height - 1, blue);
+        mark(width - 1, height - 1, white);
+        let mut out = Vec::new();
+        turn_to_fill(&frame, (width, height), &mut out);
+        let (sw, sh) = (SCREEN.0 as usize, SCREEN.1 as usize);
+        assert_eq!(out.len(), sw * sh * 4);
+        let pixel =
+            |x: usize, y: usize| <[u8; 4]>::try_from(&out[(y * sw + x) * 4..][..4]).unwrap();
+        let cases = [
+            (
+                "top left of the frame at the top right",
+                pixel(sw - 1, 0),
+                red,
+            ),
+            (
+                "top right of the frame at the bottom right",
+                pixel(sw - 1, sh - 1),
+                green,
+            ),
+            (
+                "bottom left of the frame at the top left",
+                pixel(0, 0),
+                blue,
+            ),
+            (
+                "bottom right of the frame at the bottom left",
+                pixel(0, sh - 1),
+                white,
+            ),
+        ];
+        for (name, got, want) in cases {
+            assert_eq!(got, want, "{name}");
+        }
+    }
 }

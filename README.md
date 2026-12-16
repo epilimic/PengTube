@@ -27,7 +27,8 @@ random.
   **Enter** (or A) chooses what it is on.
 - On the search box, **Enter** lets you type a new search; **Enter** searches, **Esc** keeps the old
   one. Typing is keyboard only for now.
-- On a video, **Enter** plays it at the top of the screen. **Space** pauses it.
+- On a video, **Enter** plays it at the top of the screen. **Space** pauses it, and **R** turns it
+  sideways to fill the whole screen, and back.
 - **Keep playing when closed** lets the sound play on while PengTube is closed. Otherwise the video
   pauses and goes on when you open PengTube again.
 - **Backspace** or **Esc** (or B) closes PengTube. It opens again as you left it.

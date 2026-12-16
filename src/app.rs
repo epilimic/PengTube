@@ -227,7 +227,7 @@ pub fn keys(session: &Session, keys: &[u8], shift: bool, typing: bool) {
     let mut changed = false;
     for &vk in keys {
         let typing = typing && app.typing.is_some();
-        if !typing && vk != ui::VK_SPACE {
+        if !typing && vk != ui::VK_SPACE && vk != ui::VK_R {
             continue;
         }
         act(app, |app| app.key(vk, shift));
@@ -255,12 +255,19 @@ fn act(app: &mut App, press: impl FnOnce(&mut App) -> Action) -> bool {
             // The old one stops before the new one starts.
             playing.player = None;
             playing.paused_by_closing = false;
-            playing.player = Some(player::Player::start(VIDEO.load(Ordering::Acquire), link));
+            let video = VIDEO.load(Ordering::Acquire);
+            playing.player = Some(player::Player::start(video, link, app.turned));
         }
         Action::Pause => {
             let playing = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(player) = &playing.player {
                 player.paused.store(app.paused, Ordering::Release);
+            }
+        }
+        Action::Turn => {
+            let playing = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(player) = &playing.player {
+                player.turned.store(app.turned, Ordering::Release);
             }
         }
         Action::Background(_) => save(app),

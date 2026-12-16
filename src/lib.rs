@@ -549,9 +549,9 @@ unsafe extern "C" fn on_keys(held: *const u8, len: usize) {
 }
 
 extern "C" fn captures(vk: u8) -> bool {
-    // While the search box takes typing every key is PengTube's, and space while it is open.
+    // While the search box takes typing every key is PengTube's, and space and R while it is open.
     if app::TYPING.load(Ordering::Acquire)
-        || (vk == ui::VK_SPACE && app::SHOWN.load(Ordering::Acquire))
+        || (matches!(vk, ui::VK_SPACE | ui::VK_R) && app::SHOWN.load(Ordering::Acquire))
     {
         return true;
     }

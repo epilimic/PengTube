@@ -74,6 +74,8 @@ pub enum Action {
     Pause,
     /// Search for penguins, a search picked at random.
     Penguins,
+    /// The video turned to fill the screen, or back.
+    Turn,
     /// Whether to play on once PengTube is closed, switched.
     Background(bool),
 }
@@ -98,6 +100,8 @@ pub struct App {
     /// The id of the video playing, or paused.
     pub playing: Option<String>,
     pub paused: bool,
+    /// Whether the video is turned to fill the screen.
+    pub turned: bool,
     pub background: bool,
 }
 
@@ -112,6 +116,7 @@ impl App {
             note: None,
             playing: None,
             paused: false,
+            turned: false,
             background,
         }
     }
@@ -197,14 +202,20 @@ impl App {
         Action::Redraw
     }
 
-    /// A key pressed on the keyboard while nothing is typed: space pauses.
+    /// A key pressed on the keyboard while nothing is typed: space pauses, R turns the video to
+    /// fill the screen and back.
     pub fn key(&mut self, vk: u8, shift: bool) -> Action {
         let Some(typing) = self.typing.as_mut() else {
-            return if vk == VK_SPACE && self.playing.is_some() {
-                self.paused = !self.paused;
-                Action::Pause
-            } else {
-                Action::None
+            return match vk {
+                VK_SPACE if self.playing.is_some() => {
+                    self.paused = !self.paused;
+                    Action::Pause
+                }
+                VK_R if self.playing.is_some() => {
+                    self.turned = !self.turned;
+                    Action::Turn
+                }
+                _ => Action::None,
             };
         };
         match vk {
@@ -431,6 +442,7 @@ pub const VK_BACKSPACE: u8 = 0x08;
 pub const VK_ENTER: u8 = 0x0d;
 pub const VK_ESCAPE: u8 = 0x1b;
 pub const VK_SPACE: u8 = 0x20;
+pub const VK_R: u8 = 0x52;
 
 /// The character a key types, on a US layout: letters, digits, space and a little punctuation.
 pub fn typed(vk: u8, shift: bool) -> Option<char> {
@@ -866,12 +878,31 @@ mod tests {
     }
 
     #[test]
-    fn space_pauses_only_what_plays() {
-        let mut app = app_with(2);
-        assert_eq!(app.key(VK_SPACE, false), Action::None, "nothing playing");
-        app.play(0);
-        assert_eq!(app.key(VK_SPACE, false), Action::Pause);
-        assert!(app.paused);
+    fn space_pauses_and_r_turns_only_what_plays() {
+        let cases = [
+            ("space", VK_SPACE, Action::Pause),
+            ("r", VK_R, Action::Turn),
+        ];
+        for (name, vk, want) in cases {
+            let mut app = app_with(2);
+            assert_eq!(app.key(vk, false), Action::None, "{name}: nothing playing");
+            app.play(0);
+            assert_eq!(app.key(vk, false), want, "{name}");
+            assert_eq!(
+                (app.paused, app.turned),
+                (vk == VK_SPACE, vk == VK_R),
+                "{name}"
+            );
+        }
+        let mut typing = app_with(2);
+        typing.play(0);
+        typing.typing = Some(String::new());
+        typing.key(VK_R, false);
+        assert_eq!(
+            typing.typing.as_deref(),
+            Some("r"),
+            "r is typed in the search box"
+        );
     }
 
     #[test]
