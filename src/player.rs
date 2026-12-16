@@ -6,6 +6,7 @@
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,11 @@ const RATE: u32 = 48_000;
 const CHANNELS: u16 = 2;
 /// How much sound to keep queued ahead of what plays.
 const AHEAD: Duration = Duration::from_millis(300);
+/// How much is decoded ahead of what plays: a second of pictures, and ten of sound in chunks of
+/// 1024 samples of each channel.
+const FRAMES_AHEAD: usize = FPS as usize;
+const SOUND_CHUNK: usize = 1024 * CHANNELS as usize * 4;
+const SOUND_CHUNKS_AHEAD: usize = 10 * RATE as usize / 1024;
 
 /// A video playing, stopped when dropped: its threads stop reading, and the programs end when
 /// they next write.
@@ -95,49 +101,54 @@ fn play(
     what: &str,
     stop: &Arc<AtomicBool>,
 ) -> Result<(), String> {
-    // A file on this computer plays as it is; anything else is looked up on YouTube.
-    let found = if std::path::Path::new(what).is_file() {
-        Some((what.to_string(), what.to_string()))
+    // A file on this computer plays as it is; anything else yt-dlp fetches from YouTube, a link
+    // or the first video words find, and hands to ffmpeg as it comes.
+    let file = std::path::Path::new(what).is_file();
+    let target = if file || what.contains("://") {
+        what.to_string()
     } else {
-        find(session, what, stop)?
+        format!("ytsearch1:{what}")
     };
-    let Some((title, url)) = found else {
-        return Ok(());
-    };
-    session.host.log(&format!("PengTube: playing {title}"));
-
-    // Only a stream from the web can drop and need reconnecting; ffmpeg refuses the options for
-    // a file.
-    let reconnect: &[&str] = if url.contains("://") {
-        &[
-            "-reconnect",
-            "1",
-            "-reconnect_streamed",
-            "1",
-            "-reconnect_delay_max",
-            "5",
-        ]
-    } else {
-        &[]
-    };
-    let ffmpeg = |args: &[&str]| -> Result<File, String> {
-        let mut all = vec!["-nostdin", "-loglevel", "error"];
-        all.extend_from_slice(reconnect);
-        all.extend_from_slice(&["-i", &url]);
-        all.extend_from_slice(args);
-        all.push("pipe:1");
-        let (out, err) = launch::run("ffmpeg", &all).map_err(|e| format!("ffmpeg: {e}"))?;
-        log_lines("ffmpeg", err, 20);
-        Ok(out)
-    };
+    session.host.log(&format!("PengTube: playing {target}"));
+    let fetch = [
+        "-q",
+        "--no-playlist",
+        "-f",
+        "18/b[height<=480]/b",
+        "-o",
+        "-",
+        &target,
+    ];
     let scale = format!("fps={FPS},scale={}:{}", VIDEO.0, VIDEO.1);
-    let frames = ffmpeg(&["-an", "-vf", &scale, "-f", "rawvideo", "-pix_fmt", "rgba"])?;
-    let rate = RATE.to_string();
-    let channels = CHANNELS.to_string();
-    let samples = ffmpeg(&["-vn", "-ac", &channels, "-ar", &rate, "-f", "f32le"])?;
+    let (rate, channels) = (RATE.to_string(), CHANNELS.to_string());
+    let input = if file { target.as_str() } else { "pipe:0" };
+    // The picture comes out of ffmpeg's output, the sound out of the first extra one.
+    #[rustfmt::skip]
+    let decode = [
+        "-nostdin", "-loglevel", "error", "-i", input,
+        "-map", "0:v:0", "-vf", &scale, "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1",
+        "-map", "0:a:0?", "-ac", &channels, "-ar", &rate, "-f", "f32le", "pipe:3",
+    ];
+    let decode = launch::Stage {
+        program: "ffmpeg",
+        args: &decode,
+        outside: false,
+    };
+    let fetch = launch::Stage {
+        program: "yt-dlp",
+        args: &fetch,
+        outside: true,
+    };
+    let stages: &[launch::Stage] = if file { &[decode] } else { &[fetch, decode] };
+    let launch::Opened { out, err, extra } = launch::run(stages, 1)?;
+    log_lines("player", err, 20);
+    let sound = extra.into_iter().next().ok_or("no sound")?;
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
+    let (width, height) = VIDEO;
+    let frames = read_ahead(out, (width * height * 4) as usize, FRAMES_AHEAD);
+    let samples = read_ahead(sound, SOUND_CHUNK, SOUND_CHUNKS_AHEAD);
 
     let clock = Arc::new(Clock {
         written: AtomicU64::new(0),
@@ -157,54 +168,24 @@ fn play(
     Ok(())
 }
 
-/// Looks `what` up with yt-dlp: a link, or words to search for. The video's title and stream, or
-/// `None` when PengTube closed first.
-fn find(
-    session: &Session,
-    what: &str,
-    stop: &AtomicBool,
-) -> Result<Option<(String, String)>, String> {
-    let target = if what.contains("://") {
-        what.to_string()
-    } else {
-        format!("ytsearch1:{what}")
-    };
-    session.host.log(&format!("PengTube: looking up {target}"));
-    let began = Instant::now();
-    let args = [
-        "--no-playlist",
-        "-f",
-        "18/b[height<=480]/b",
-        "--print",
-        "title",
-        "--print",
-        "urls",
-        &target,
-    ];
-    let (mut found, err) = launch::run("yt-dlp", &args).map_err(|e| format!("yt-dlp: {e}"))?;
-    let said = log_lines("yt-dlp", err, 20);
-    let mut out = String::new();
-    let _ = found.read_to_string(&mut out);
-    let _ = said.join();
-    session.host.log(&format!(
-        "PengTube: yt-dlp ended after {:.1} s",
-        began.elapsed().as_secs_f64()
-    ));
-    if stop.load(Ordering::Acquire) {
-        return Ok(None);
-    }
-    let mut lines = out.lines();
-    let title = lines.next().unwrap_or_default().to_string();
-    let url = lines
-        .next()
-        .filter(|l| l.starts_with("http"))
-        .ok_or("yt-dlp found nothing to play")?
-        .to_string();
-    Ok(Some((title, url)))
+/// Reads `from` in whole chunks of `size` bytes, up to `most` of them ahead of what is taken:
+/// ffmpeg writes the picture and the sound as it decodes them, and must not wait on one while the
+/// other runs dry. A chunk cut short at the end is dropped.
+fn read_ahead(mut from: File, size: usize, most: usize) -> Receiver<Vec<u8>> {
+    let (send, receive) = std::sync::mpsc::sync_channel(most);
+    std::thread::spawn(move || {
+        loop {
+            let mut chunk = vec![0u8; size];
+            if from.read_exact(&mut chunk).is_err() || send.send(chunk).is_err() {
+                break;
+            }
+        }
+    });
+    receive
 }
 
 /// Copies the decoded sound into a mod audio stream, keeping [`AHEAD`] of it queued.
-fn feed_sound(session: &Session, mut from: impl Read, clock: &Clock, stop: &AtomicBool) {
+fn feed_sound(session: &Session, from: Receiver<Vec<u8>>, clock: &Clock, stop: &AtomicBool) {
     let Some(stream) = session.streams.open(RATE, CHANNELS, 1.0) else {
         session
             .host
@@ -213,13 +194,11 @@ fn feed_sound(session: &Session, mut from: impl Read, clock: &Clock, stop: &Atom
     };
     *clock.stream.lock().unwrap_or_else(|e| e.into_inner()) = Some(stream);
     let ahead = (AHEAD.as_secs_f64() * f64::from(RATE)) as usize * usize::from(CHANNELS);
-    let mut bytes = vec![0u8; 4096 * 4];
-    let mut samples = Vec::with_capacity(4096);
+    let mut samples = Vec::with_capacity(SOUND_CHUNK / 4);
     while !stop.load(Ordering::Acquire) {
-        // Whole chunks only: a read that ends inside a sample would shift every one after it.
-        if from.read_exact(&mut bytes).is_err() {
+        let Ok(bytes) = from.recv() else {
             break;
-        }
+        };
         samples.clear();
         samples.extend(
             bytes
@@ -272,20 +251,19 @@ fn heard(session: &Session, clock: &Clock) -> Option<f64> {
 fn show_pictures(
     session: &Session,
     screen: u64,
-    mut from: impl Read,
+    from: Receiver<Vec<u8>>,
     clock: &Clock,
     stop: &AtomicBool,
 ) {
     let (width, height) = VIDEO;
     let rect = (VIDEO_AT.0, VIDEO_AT.1, width, height);
-    let mut frame = vec![0u8; (width * height * 4) as usize];
     let when = home::points();
     let begun = Instant::now();
     let mut index = 0u64;
     while !stop.load(Ordering::Acquire) {
-        if from.read_exact(&mut frame).is_err() {
+        let Ok(frame) = from.recv() else {
             break;
-        }
+        };
         let due = index as f64 / f64::from(FPS);
         index += 1;
         loop {

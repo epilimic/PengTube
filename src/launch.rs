@@ -36,12 +36,27 @@ pub fn start() -> Result<(), String> {
     Ok(())
 }
 
-/// Starts `program` with `args`: what it writes, and what it writes about itself.
-pub fn run(program: &str, args: &[&str]) -> Result<(File, File), String> {
+/// One program of a pipeline, and whether it needs the network the title does not have.
+pub struct Stage<'a> {
+    pub program: &'a str,
+    pub args: &'a [&'a str],
+    pub outside: bool,
+}
+
+/// What a pipeline writes: the last program's output, what they all write about themselves, and
+/// the extra outputs, which the programs write to as descriptors 3 and on.
+pub struct Opened {
+    pub out: File,
+    pub err: File,
+    pub extra: Vec<File>,
+}
+
+/// Starts `stages`, each writing into the next, with `extra` more outputs.
+pub fn run(stages: &[Stage], extra: usize) -> Result<Opened, String> {
     LAUNCHER
         .get()
         .ok_or("PengTube could not start programs when it loaded")?
-        .run(program, args)
+        .run(stages, extra)
 }
 
 impl Launcher {
@@ -66,38 +81,65 @@ impl Launcher {
         })
     }
 
-    /// Starts `program` with `args`: what it writes, and what it writes about itself. Reading both
-    /// to their end waits for it to finish; dropping them ends it the next time it writes.
-    pub fn run(&self, program: &str, args: &[&str]) -> Result<(File, File), String> {
+    /// Starts `stages`, each writing into the next, with `extra` more outputs. Reading what they
+    /// write to its end waits for them to finish; dropping it ends them the next time they write.
+    pub fn run(&self, stages: &[Stage], extra: usize) -> Result<Opened, String> {
         let n = self.next.fetch_add(1, Ordering::Relaxed);
-        let out = self.dir.join(format!("out-{n}"));
-        let err = self.dir.join(format!("err-{n}"));
-        fifo(&out)?;
-        fifo(&err)?;
-        let mut line = String::new();
-        if self.outside {
-            line.push_str("systemd-run --user --pipe --quiet --collect -- ");
+        // In the order the shell opens them as it starts the pipeline.
+        let pipes: Vec<PathBuf> = (0..2 + extra)
+            .map(|i| self.dir.join(format!("{n}-{i}")))
+            .collect();
+        let made = pipes.iter().try_for_each(|pipe| fifo(pipe));
+        if let Err(e) = made {
+            pipes
+                .iter()
+                .for_each(|pipe| drop(std::fs::remove_file(pipe)));
+            return Err(e);
         }
-        line.push_str(&quote(program));
-        for arg in args {
-            line.push(' ');
-            line.push_str(&quote(arg));
+        let mut line = String::from("{ ");
+        for (i, stage) in stages.iter().enumerate() {
+            if i > 0 {
+                line.push_str(" | ");
+            }
+            if stage.outside && self.outside {
+                line.push_str("systemd-run --user --pipe --quiet --collect -- ");
+            }
+            line.push_str(&quote(stage.program));
+            for arg in stage.args {
+                line.push(' ');
+                line.push_str(&quote(arg));
+            }
         }
-        line.push_str(&format!(
-            " </dev/null >{} 2>{} &\n",
-            quote(&out.to_string_lossy()),
-            quote(&err.to_string_lossy())
-        ));
-        self.shell
+        line.push_str("; } </dev/null");
+        for (fd, pipe) in pipes.iter().enumerate() {
+            line.push_str(&format!(" {}>{}", fd + 1, quote(&pipe.to_string_lossy())));
+        }
+        line.push_str(" &\n");
+        let written = self
+            .shell
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .write_all(line.as_bytes())
-            .map_err(|e| format!("the shell that starts programs has gone ({e})"))?;
-        // The shell opens them in this order as it starts the program.
-        let opened = File::open(&out).and_then(|out| Ok((out, File::open(&err)?)));
-        let _ = std::fs::remove_file(&out);
-        let _ = std::fs::remove_file(&err);
-        opened.map_err(|e| format!("cannot read what {program} writes: {e}"))
+            .write_all(line.as_bytes());
+        let opened = written
+            .map_err(|e| format!("the shell that starts programs has gone ({e})"))
+            .and_then(|()| {
+                pipes
+                    .iter()
+                    .map(|pipe| File::open(pipe).map_err(|e| format!("cannot read a pipe: {e}")))
+                    .collect::<Result<Vec<_>, _>>()
+            });
+        pipes
+            .iter()
+            .for_each(|pipe| drop(std::fs::remove_file(pipe)));
+        let mut opened = opened?.into_iter();
+        let (Some(out), Some(err)) = (opened.next(), opened.next()) else {
+            return Err("no pipes".into());
+        };
+        Ok(Opened {
+            out,
+            err,
+            extra: opened.collect(),
+        })
     }
 }
 
@@ -134,23 +176,59 @@ mod tests {
     }
 
     #[test]
-    fn a_program_gets_its_words_as_given_and_its_output_comes_back() {
+    fn programs_get_their_words_as_given_and_their_output_comes_back() {
         let dir = std::env::temp_dir().join(format!("pengtube-test-{}", std::process::id()));
         let launcher = Launcher::start(dir.clone(), false).unwrap();
+        let run = |stages: &[Stage], extra| launcher.run(stages, extra).unwrap();
         let cases = [
             ("plain", "a"),
             ("spaces", "two words"),
             ("quotes", "it's \"so\""),
-            ("shell", "$HOME `x` ; & > *"),
+            ("shell", "$HOME `x` ; & > * }"),
         ];
         for (name, word) in cases {
-            let (out, err) = launcher
-                .run("sh", &["-c", "printf %s \"$1\"; printf e >&2", "sh", word])
-                .unwrap();
+            let args = [
+                "-c",
+                "printf %s \"$1\"; printf e >&2; printf x >&3",
+                "sh",
+                word,
+            ];
+            let stage = Stage {
+                program: "sh",
+                args: &args,
+                outside: false,
+            };
+            let Opened { out, err, extra } = run(&[stage], 1);
             assert_eq!(read(out), word, "{name}");
             assert_eq!(read(err), "e", "{name}: what it says about itself");
+            let extra: Vec<String> = extra.into_iter().map(read).collect();
+            assert_eq!(extra, ["x"], "{name}: the extra output");
         }
-        let (out, err) = launcher.run("no-such-program-pengtube", &[]).unwrap();
+        let first = ["-c", "printf ab"];
+        let second = ["-c", "cat; printf c"];
+        let pipeline = [
+            Stage {
+                program: "sh",
+                args: &first,
+                outside: false,
+            },
+            Stage {
+                program: "sh",
+                args: &second,
+                outside: false,
+            },
+        ];
+        assert_eq!(
+            read(run(&pipeline, 0).out),
+            "abc",
+            "each writes into the next"
+        );
+        let missing = Stage {
+            program: "no-such-program-pengtube",
+            args: &[],
+            outside: false,
+        };
+        let Opened { out, err, .. } = run(&[missing], 0);
         assert_eq!(read(out), "", "a missing program writes nothing");
         assert!(!read(err).is_empty(), "the shell says why");
         assert_eq!(
