@@ -2,8 +2,6 @@
 
 A YouTube app for the title's in-game phone, as a [PengVIn](https://github.com/lobomfz/PengVIn) mod.
 
-**Status:** early. PengTube's icon shows on the phone's home screen; selecting it and pressing A (or Enter) opens it.
-
 ## Needs
 
 - PengVIn with mod ABI v1.4, which adds screens and programs for mods
