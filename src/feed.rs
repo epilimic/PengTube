@@ -20,14 +20,11 @@ pub fn search(query: &str) -> Result<Vec<Entry>, String> {
         "%(id)s\t%(title)s\t%(channel,uploader)s\t%(duration)s",
         &target,
     ];
-    let fetch = launch::Stage {
-        program: "yt-dlp",
-        args: &args,
-        outside: true,
-    };
-    let launch::Opened {
-        mut out, mut err, ..
-    } = launch::run(&[fetch], 0)?;
+    let launch::Started {
+        output: mut out,
+        errors: mut err,
+        ..
+    } = launch::run("yt-dlp", &args, true, None, 0)?;
     let said = std::thread::spawn(move || {
         let mut text = String::new();
         let _ = err.read_to_string(&mut text);
@@ -86,25 +83,22 @@ pub fn thumbnails(ids: &[String], mut got: impl FnMut(usize, Option<Art>)) -> Re
     let (width, height) = THUMB;
     let bytes = (width * height * 4) as usize;
     let scale = format!("scale={width}:{height}");
-    // Each thumbnail comes whole, or as nothing but zeros: the next one always starts in place.
+    // Each thumbnail is followed by zeros and cut to its size, so one that fails is nothing but
+    // zeros and the next one always starts in place.
     let script = format!(
-        "for id; do ffmpeg -nostdin -loglevel error \
+        "for id; do {{ ffmpeg -nostdin -loglevel error \
          -i \"https://i.ytimg.com/vi/$id/mqdefault.jpg\" -vf {scale} -frames:v 1 \
-         -f rawvideo -pix_fmt rgba - > \"$0.$id\" 2>/dev/null; \
-         if [ \"$(wc -c < \"$0.$id\")\" = {bytes} ]; then cat \"$0.$id\"; \
-         else head -c {bytes} /dev/zero; fi; rm -f \"$0.$id\"; done"
+         -f rawvideo -pix_fmt rgba - 2>/dev/null; head -c {bytes} /dev/zero; }} \
+         | head -c {bytes}; done"
     );
-    let scratch = std::env::temp_dir().join(format!("pengtube-thumb-{}", std::process::id()));
-    let scratch = scratch.to_string_lossy().into_owned();
-    let mut args = vec!["-c", script.as_str(), scratch.as_str()];
+    let mut args = vec!["-c", script.as_str(), "thumbnails"];
     args.extend(ids.iter().map(String::as_str));
-    let fetch = launch::Stage {
-        program: "sh",
-        args: &args,
-        outside: true,
-    };
-    let launch::Opened { mut out, err, .. } = launch::run(&[fetch], 0)?;
-    drop(err);
+    // What the loop writes about itself is held open, unread, until it is done.
+    let launch::Started {
+        output: mut out,
+        errors: _errors,
+        ..
+    } = launch::run("sh", &args, true, None, 0)?;
     for index in 0..ids.len() {
         let mut rgba = vec![0u8; bytes];
         if out.read_exact(&mut rgba).is_err() {

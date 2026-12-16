@@ -5,6 +5,7 @@
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
+use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
@@ -172,20 +173,20 @@ fn play(
         "-map", "0:v:0", "-vf", &scale, "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1",
         "-map", "0:a:0?", "-ac", &channels, "-ar", &rate, "-f", "f32le", "pipe:3",
     ];
-    let decode = launch::Stage {
-        program: "ffmpeg",
-        args: &decode,
-        outside: false,
+    // yt-dlp's output is ffmpeg's input; a file goes to ffmpeg as it is.
+    let fetched = if file {
+        None
+    } else {
+        let fetched = launch::run("yt-dlp", &fetch, true, None, 0)?;
+        log_lines("yt-dlp", fetched.errors, 20);
+        Some(fetched.output)
     };
-    let fetch = launch::Stage {
-        program: "yt-dlp",
-        args: &fetch,
-        outside: true,
-    };
-    let stages: &[launch::Stage] = if file { &[decode] } else { &[fetch, decode] };
-    let launch::Opened { out, err, extra } = launch::run(stages, 1)?;
-    log_lines("player", err, 20);
-    let sound = extra.into_iter().next().ok_or("no sound")?;
+    let input = fetched.as_ref().map(AsFd::as_fd);
+    let decoded = launch::run("ffmpeg", &decode, false, input, 1)?;
+    drop(fetched);
+    log_lines("ffmpeg", decoded.errors, 20);
+    let out = decoded.output;
+    let sound = decoded.extra.into_iter().next().ok_or("no sound")?;
     if flags.stopped() {
         return Ok(false);
     }

@@ -25,7 +25,7 @@ use pengvin_mod::Install;
 use pengvin_mod::session::{Init, Listeners, Pad, ScreenPaint, ScreenWatcher, Session};
 
 /// The oldest mod interface PengTube runs on: 2.7, the first with `Screens`.
-const MINOR: u16 = 7;
+const MINOR: u16 = 8;
 
 /// The watcher that reads the phone's screen and paints PengTube's icon, and the one that hides
 /// the title's ring while PengTube's icon is selected; 0 before they are registered.
@@ -122,12 +122,6 @@ pub unsafe extern "C" fn pengvin_mod_v2(
         return false;
     }
     let _ = SESSION.set(Shared(*session));
-    // Before the title opens the GPU, or programs started later hang.
-    if let Err(e) = launch::start() {
-        session
-            .host
-            .log(&format!("PengTube: cannot play videos: {e}"));
-    }
     // SAFETY: PengVIn passes a nul-terminated path, or null.
     let ini = (!ini.is_null()).then(|| unsafe { CStr::from_ptr(ini) });
     let ini = ini.map(|p| PathBuf::from(p.to_string_lossy().as_ref()));

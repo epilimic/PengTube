@@ -14,7 +14,12 @@ The mod is `target/release/libpengtube.so`. Copy it into your PengVIn Mods folde
 
 ## Needs
 
-[`yt-dlp`](https://github.com/yt-dlp/yt-dlp) and `ffmpeg`, from your distribution's packages.
+PengVIn with mod ABI 2.8, which adds screens and programs for mods (the `mods/screens` work, not
+yet merged).
+
+[`yt-dlp`](https://github.com/yt-dlp/yt-dlp) and `ffmpeg`, from your distribution's
+packages. `yt-dlp` runs through `systemd-run --user` when it is there, since the title's own
+programs have no network.
 
 ## Using it
 
