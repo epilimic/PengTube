@@ -1,0 +1,268 @@
+//! Moving between the title's icons and PengTube's: the title's carousel ends at the last icon of
+//! its last row, and PengTube's icon becomes the next one. Presses that move to, on or away from
+//! PengTube's icon are hidden from the title until they are let go, so its own selection stays
+//! where it was.
+
+/// The presses PengTube looks at, from the pad or the keyboard.
+pub const UP: u8 = 1;
+pub const DOWN: u8 = 2;
+pub const LEFT: u8 = 4;
+pub const RIGHT: u8 = 8;
+pub const ACCEPT: u8 = 16;
+const ALL: u8 = UP | DOWN | LEFT | RIGHT | ACCEPT;
+
+/// The pad and the keyboard each hold their own presses.
+pub const PAD: usize = 0;
+pub const KEYBOARD: usize = 1;
+
+#[derive(Clone, Copy, Default)]
+struct Source {
+    held: u8,
+    hidden: u8,
+}
+
+/// What the player has selected on the phone's home screen.
+pub struct Nav {
+    /// Whether PengTube's icon is selected, in place of the title's.
+    pub ours: bool,
+    sources: [Source; 2],
+}
+
+/// What a poll led to, besides the presses to hide.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Moved {
+    No,
+    In,
+    Out,
+    Accepted,
+}
+
+impl Nav {
+    pub const fn new() -> Self {
+        let none = Source { held: 0, hidden: 0 };
+        Nav {
+            ours: false,
+            sources: [none; 2],
+        }
+    }
+
+    /// One poll of `source` with `down` held. `title` is the title's selection as `(row, column)`
+    /// and `last` its last icon; `home` whether the home screen shows. Returns the presses to hide
+    /// from the title, and what changed.
+    pub fn poll(
+        &mut self,
+        source: usize,
+        down: u8,
+        title: Option<(u8, u8)>,
+        last: (u8, u8),
+        home: bool,
+    ) -> (u8, Moved) {
+        let mut moved = Moved::No;
+        if !home && self.ours {
+            self.ours = false;
+            moved = Moved::Out;
+        }
+        let s = &mut self.sources[source];
+        let pressed = down & !s.held;
+        s.held = down;
+        for press in [UP, DOWN, LEFT, RIGHT, ACCEPT] {
+            if pressed & press == 0 {
+                continue;
+            }
+            if self.ours {
+                s.hidden |= press;
+                if press & (UP | LEFT) != 0 {
+                    self.ours = false;
+                    moved = Moved::Out;
+                } else if press == ACCEPT {
+                    moved = Moved::Accepted;
+                }
+            } else if home && enters(press, title, last) {
+                self.ours = true;
+                s.hidden |= press;
+                moved = Moved::In;
+            }
+        }
+        if self.ours {
+            s.hidden |= down & ALL;
+        }
+        s.hidden &= down;
+        (s.hidden, moved)
+    }
+}
+
+/// Whether `press` moves from the title's selection to PengTube's icon: down from the last row, or
+/// right from the last icon.
+fn enters(press: u8, title: Option<(u8, u8)>, last: (u8, u8)) -> bool {
+    title.is_some_and(|spot| match press {
+        DOWN => spot.0 == last.0,
+        RIGHT => spot == last,
+        _ => false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LAST: (u8, u8) = (2, 3);
+
+    /// Presses and lets go of `press` on the pad; what was hidden while it was down.
+    fn tap(nav: &mut Nav, press: u8, title: Option<(u8, u8)>) -> (u8, Moved) {
+        let pressed = nav.poll(PAD, press, title, LAST, true);
+        let (after, _) = nav.poll(PAD, 0, title, LAST, true);
+        assert_eq!(after, 0, "nothing stays hidden once let go");
+        pressed
+    }
+
+    #[test]
+    fn presses_move_to_and_from_pengtube_s_icon_like_the_title_s_carousel() {
+        let cases: [(&str, bool, u8, Option<(u8, u8)>, (u8, Moved), bool); 11] = [
+            (
+                "down from the last row",
+                false,
+                DOWN,
+                Some((2, 1)),
+                (DOWN, Moved::In),
+                true,
+            ),
+            (
+                "right from the last icon",
+                false,
+                RIGHT,
+                Some(LAST),
+                (RIGHT, Moved::In),
+                true,
+            ),
+            (
+                "right inside the last row",
+                false,
+                RIGHT,
+                Some((2, 2)),
+                (0, Moved::No),
+                false,
+            ),
+            (
+                "down from a row above",
+                false,
+                DOWN,
+                Some((1, 3)),
+                (0, Moved::No),
+                false,
+            ),
+            (
+                "down with no selection seen",
+                false,
+                DOWN,
+                None,
+                (0, Moved::No),
+                false,
+            ),
+            (
+                "accept on the title's icon",
+                false,
+                ACCEPT,
+                Some(LAST),
+                (0, Moved::No),
+                false,
+            ),
+            (
+                "up from PengTube's icon",
+                true,
+                UP,
+                Some((2, 1)),
+                (UP, Moved::Out),
+                false,
+            ),
+            (
+                "left from PengTube's icon",
+                true,
+                LEFT,
+                Some(LAST),
+                (LEFT, Moved::Out),
+                false,
+            ),
+            (
+                "down on PengTube's icon",
+                true,
+                DOWN,
+                Some(LAST),
+                (DOWN, Moved::No),
+                true,
+            ),
+            (
+                "right on PengTube's icon",
+                true,
+                RIGHT,
+                Some(LAST),
+                (RIGHT, Moved::No),
+                true,
+            ),
+            (
+                "accept on PengTube's icon",
+                true,
+                ACCEPT,
+                Some(LAST),
+                (ACCEPT, Moved::Accepted),
+                true,
+            ),
+        ];
+        for (name, ours, press, title, want, after) in cases {
+            let mut nav = Nav { ours, ..Nav::new() };
+            assert_eq!(tap(&mut nav, press, title), want, "{name}");
+            assert_eq!(nav.ours, after, "{name}: selected after");
+        }
+    }
+
+    #[test]
+    fn a_press_held_on_pengtube_s_icon_stays_hidden_after_moving_away() {
+        let mut nav = Nav {
+            ours: true,
+            ..Nav::new()
+        };
+        assert_eq!(nav.poll(PAD, UP, Some(LAST), LAST, true), (UP, Moved::Out));
+        assert_eq!(
+            nav.poll(PAD, UP | LEFT, Some(LAST), LAST, true),
+            (UP, Moved::No),
+            "up is still held; left is the title's again"
+        );
+        assert_eq!(nav.poll(PAD, 0, Some(LAST), LAST, true), (0, Moved::No));
+    }
+
+    #[test]
+    fn leaving_the_home_screen_gives_the_selection_back() {
+        let mut nav = Nav {
+            ours: true,
+            ..Nav::new()
+        };
+        assert_eq!(
+            nav.poll(PAD, DOWN, Some(LAST), LAST, false),
+            (0, Moved::Out),
+            "off the home screen presses are the title's"
+        );
+        assert!(!nav.ours);
+        assert_eq!(
+            nav.poll(KEYBOARD, DOWN, Some(LAST), LAST, false),
+            (0, Moved::No),
+            "no way in off the home screen"
+        );
+    }
+
+    #[test]
+    fn the_pad_and_the_keyboard_hold_their_own_presses() {
+        let mut nav = Nav::new();
+        assert_eq!(
+            nav.poll(KEYBOARD, DOWN, Some(LAST), LAST, true),
+            (DOWN, Moved::In)
+        );
+        assert_eq!(
+            nav.poll(PAD, DOWN, Some(LAST), LAST, true),
+            (DOWN, Moved::No),
+            "the pad's down is hidden while PengTube's icon is selected"
+        );
+        assert_eq!(
+            nav.poll(KEYBOARD, DOWN, Some(LAST), LAST, true),
+            (DOWN, Moved::No)
+        );
+    }
+}

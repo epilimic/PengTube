@@ -1,16 +1,18 @@
 //! PengTube: a YouTube app for the title's in-game phone, as a PengVIn mod.
 //!
 //! The library exports `pengvin_mod_v2` and nothing else. It hands PengVIn its icon for the
-//! phone's home screen, to lay in the first free spot on frames that show that screen. Opening it
-//! and the player come in later steps.
+//! phone's home screen, to lay in the first free spot on frames that show that screen, and makes
+//! the icon the last stop of the title's icon carousel. Opening it and the player come in later
+//! steps.
 
 mod art;
 mod home;
+mod nav;
 
 use std::ffi::{CStr, c_char};
 use std::path::PathBuf;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use pengvin_mod::Install;
 use pengvin_mod::session::{Init, Listeners, ScreenPaint, ScreenWatcher, Session};
@@ -18,8 +20,36 @@ use pengvin_mod::session::{Init, Listeners, ScreenPaint, ScreenWatcher, Session}
 /// The oldest mod interface PengTube runs on: 2.7, the first with `Screens`.
 const MINOR: u16 = 7;
 
-/// The phone screen watcher's handle, 0 before it is registered.
+/// The watcher that reads the phone's screen and paints PengTube's icon, and the one that hides
+/// the title's ring while PengTube's icon is selected; 0 before they are registered.
 static WATCHER: AtomicU64 = AtomicU64::new(0);
+static COVER: AtomicU64 = AtomicU64::new(0);
+
+/// PengTube's icon, plain and with the selection ring.
+static ART: OnceLock<(art::Art, art::Art)> = OnceLock::new();
+
+/// What PengTube knows of the phone: the selection, and from the latest read whether the home
+/// screen shows, the title's selection on it, and the read itself.
+struct Phone {
+    nav: nav::Nav,
+    home: bool,
+    title: Option<(u8, u8)>,
+    read: Vec<u8>,
+    /// Whether the ringed icon and the cover are painted.
+    painted: bool,
+}
+
+static PHONE: Mutex<Phone> = Mutex::new(Phone {
+    nav: nav::Nav::new(),
+    home: false,
+    title: None,
+    read: Vec::new(),
+    painted: false,
+});
+
+/// The keyboard's presses hidden from the title, as `nav` bits.
+static KEYS_HIDDEN: AtomicU8 = AtomicU8::new(0);
+const LAST: (u8, u8) = (home::ROWS - 1, home::COLUMNS - 1);
 /// The session table, kept for callbacks that run after initialization.
 struct Shared(Session);
 
@@ -57,40 +87,40 @@ pub unsafe extern "C" fn pengvin_mod_v2(
         ini.map(|p| PathBuf::from(p.to_string_lossy().as_ref())),
     );
     let (width, height) = home::SCREEN;
-    let watcher = ScreenWatcher {
+    let (read_x, read_y, read_width, read_height) = home::READ;
+    let watcher = |read: bool| ScreenWatcher {
         size: size_of::<ScreenWatcher>() as u32,
         width,
         height,
-        read_x: 0,
-        read_y: 0,
-        read_width: 0,
-        read_height: 0,
-        read_every_ms: 0,
-        on_read: None,
+        read_x,
+        read_y,
+        read_width: if read { read_width } else { 0 },
+        read_height,
+        read_every_ms: 33,
+        on_read: read.then_some(on_read as _),
     };
-    let Some(handle) = session.screens.watch(&watcher, 0) else {
+    let handles = (
+        session.screens.watch(&watcher(true), 0),
+        session.screens.watch(&watcher(false), 0),
+    );
+    let (Some(icon), Some(cover)) = handles else {
         session
             .host
             .log("PengTube: PengVIn refused to show the phone's screen");
         return true;
     };
-    WATCHER.store(handle, Ordering::Release);
-    let rect = home::icon_rect(art.width, art.height);
-    let when = home::points();
-    let shown = session.screens.paint_when(
-        handle,
-        0,
-        rect,
-        &art.rgba,
-        ScreenPaint::BLEND,
-        &when,
-        home::NEEDED,
-    );
-    if !shown {
+    WATCHER.store(icon, Ordering::Release);
+    COVER.store(cover, Ordering::Release);
+    let ringed = home::ringed(&art);
+    let _ = ART.set((art, ringed));
+    if !paint_icon(session, false) {
         session
             .host
             .log("PengTube: PengVIn refused the icon for the phone's home screen");
     }
+    listeners.input.pad = Some(on_pad);
+    listeners.input.keys = Some(on_keys);
+    listeners.input.captures = Some(captures);
     listeners.shutdown = Some(shutdown);
     session
         .host
@@ -118,6 +148,140 @@ fn load_art(session: &Session, ini: Option<PathBuf>) -> art::Art {
             art::built_in()
         }
     }
+}
+
+/// Paints PengTube's icon, with the ring when `selected`, on frames that show the home screen.
+fn paint_icon(session: &Session, selected: bool) -> bool {
+    let Some((plain, ringed)) = ART.get() else {
+        return false;
+    };
+    let art = if selected { ringed } else { plain };
+    session.screens.paint_when(
+        WATCHER.load(Ordering::Acquire),
+        0,
+        home::icon_rect(art.width, art.height),
+        &art.rgba,
+        ScreenPaint::BLEND,
+        &home::points(),
+        home::NEEDED,
+    )
+}
+
+/// Paints what the selection calls for, if it changed: the ring on PengTube's icon and the
+/// title's ring hidden while PengTube's icon is selected, or neither.
+fn show(session: &Session, phone: &mut Phone) {
+    let selected = phone.nav.ours && phone.home;
+    if selected == phone.painted {
+        return;
+    }
+    phone.painted = selected;
+    paint_icon(session, selected);
+    let cover = COVER.load(Ordering::Acquire);
+    match phone.title.filter(|_| selected) {
+        Some(spot) => {
+            let (rect, rgba) = home::cover(&phone.read, spot);
+            session.screens.paint_when(
+                cover,
+                0,
+                rect,
+                &rgba,
+                ScreenPaint::BLEND,
+                &home::points(),
+                home::NEEDED,
+            );
+        }
+        None => {
+            session.screens.paint(cover, 0, (0, 0, 1, 1), &[]);
+        }
+    }
+}
+
+/// A read of the phone's screen: whether it shows the home screen, and where the title's
+/// selection is.
+unsafe extern "C" fn on_read(_user: usize, _screen: u64, rgba: *const u8, len: usize) {
+    let Some(Shared(session)) = SESSION.get() else {
+        return;
+    };
+    // SAFETY: PengVIn lends the read's pixels for this call.
+    let read = unsafe { std::slice::from_raw_parts(rgba, len) };
+    let mut phone = PHONE.lock().unwrap_or_else(|e| e.into_inner());
+    phone.home = home::is_home(read);
+    if !phone.home {
+        phone.nav.ours = false;
+    } else if !phone.painted {
+        // While PengTube's icon is selected the title's ring stays where it was; keep the read
+        // the cover was made from.
+        phone.title = home::selected(read);
+        phone.read.clear();
+        phone.read.extend_from_slice(read);
+    }
+    show(session, &mut phone);
+}
+
+/// One poll of `source`: the presses to hide from the title.
+fn poll(source: usize, down: u8) -> u8 {
+    let Some(Shared(session)) = SESSION.get() else {
+        return 0;
+    };
+    let mut phone = PHONE.lock().unwrap_or_else(|e| e.into_inner());
+    let (title, home) = (phone.title, phone.home);
+    let (hidden, moved) = phone.nav.poll(source, down, title, LAST, home);
+    if moved == nav::Moved::Accepted {
+        session
+            .host
+            .log("PengTube: selected; opening comes in a later step");
+    }
+    show(session, &mut phone);
+    hidden
+}
+
+/// The pad's buttons as `nav` presses, and back.
+const PAD_BUTTONS: [(u32, u8); 5] = [
+    (0x40, nav::UP),
+    (0x80, nav::DOWN),
+    (0x100, nav::LEFT),
+    (0x200, nav::RIGHT),
+    (0x4, nav::ACCEPT),
+];
+/// The keyboard's keys: the arrows and Enter.
+const KEYS: [(u8, u8); 5] = [
+    (0x26, nav::UP),
+    (0x28, nav::DOWN),
+    (0x25, nav::LEFT),
+    (0x27, nav::RIGHT),
+    (0x0d, nav::ACCEPT),
+];
+
+extern "C" fn on_pad(buttons: u32, _left: f32, _right: f32) -> u32 {
+    let down = PAD_BUTTONS
+        .iter()
+        .filter(|(bit, _)| buttons & bit != 0)
+        .fold(0, |all, (_, press)| all | press);
+    let hidden = poll(nav::PAD, down);
+    PAD_BUTTONS
+        .iter()
+        .filter(|(_, press)| hidden & press != 0)
+        .fold(0, |all, (bit, _)| all | bit)
+}
+
+unsafe extern "C" fn on_keys(held: *const u8, len: usize) {
+    let held = if held.is_null() {
+        &[][..]
+    } else {
+        // SAFETY: PengVIn lends the held keys for this call.
+        unsafe { std::slice::from_raw_parts(held, len) }
+    };
+    let down = KEYS
+        .iter()
+        .filter(|(vk, _)| held.contains(vk))
+        .fold(0, |all, (_, press)| all | press);
+    KEYS_HIDDEN.store(poll(nav::KEYBOARD, down), Ordering::Release);
+}
+
+extern "C" fn captures(vk: u8) -> bool {
+    let hidden = KEYS_HIDDEN.load(Ordering::Acquire);
+    KEYS.iter()
+        .any(|&(key, press)| key == vk && hidden & press != 0)
 }
 
 extern "C" fn shutdown() {

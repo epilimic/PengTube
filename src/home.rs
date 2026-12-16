@@ -1,7 +1,9 @@
-//! The phone's home screen: the points that tell it apart from the phone's other screens, and the
-//! spot PengTube's icon goes to.
+//! The phone's home screen: the points that tell it apart from the phone's other screens, the
+//! title's icon grid and its selection ring, and the spot PengTube's icon goes to.
 
 use pengvin_mod::session::ScreenPoint;
+
+use crate::art::Art;
 
 /// The phone's screen, in pixels.
 pub const SCREEN: (u32, u32) = (512, 1024);
@@ -17,14 +19,95 @@ const POINT_REACH: f32 = 0.85;
 /// How far each channel may stray from the colour (the picture is not exactly the same each frame).
 const TOLERANCE: u8 = 24;
 
-/// The icon grid: the centre of the top-left icon and the distance between rows. PengTube's icon
-/// goes to the first spot of the fourth row.
+/// The icon grid: the centre of the top-left icon and the distances between columns and rows. The
+/// title shows [`ROWS`] rows of [`COLUMNS`]; PengTube's icon goes to the first spot of the next row.
 const FIRST_ICON: (f32, f32) = (99.0, 373.0);
+const COLUMN_STEP: f32 = 105.0;
 const ROW_STEP: f32 = 117.0;
+pub const ROWS: u8 = 3;
+pub const COLUMNS: u8 = 4;
 /// The icons are ellipses: half their width and half their height.
 const ICON_RADII: (f32, f32) = (37.5, 42.5);
+/// The white ring around the selected icon: its colour, the gap between it and the icon, and its
+/// width.
+const RING: [u8; 3] = [0xf9, 0xf9, 0xf9];
+const RING_GAP: f32 = 4.0;
+const RING_WIDTH: f32 = 2.5;
 /// The centre of PengTube's spot.
-const ICON_CENTRE: (f32, f32) = (FIRST_ICON.0, FIRST_ICON.1 + 3.0 * ROW_STEP);
+const ICON_CENTRE: (f32, f32) = (FIRST_ICON.0, FIRST_ICON.1 + ROWS as f32 * ROW_STEP);
+
+/// The region read back: the title's icons with their rings and a little around them.
+/// `(x, y, width, height)`.
+pub const READ: (u32, u32, u32, u32) = (44, 312, 424, 356);
+
+/// The centre of the title's icon at `(row, column)`.
+fn centre((row, column): (u8, u8)) -> (f32, f32) {
+    (
+        FIRST_ICON.0 + f32::from(column) * COLUMN_STEP,
+        FIRST_ICON.1 + f32::from(row) * ROW_STEP,
+    )
+}
+
+fn at(read: &[u8], x: f32, y: f32) -> Option<[u8; 4]> {
+    let (rx, ry, rw, rh) = READ;
+    let (x, y) = (x.floor(), y.floor());
+    if x < rx as f32 || y < ry as f32 || x >= (rx + rw) as f32 || y >= (ry + rh) as f32 {
+        return None;
+    }
+    let i = (((y as u32 - ry) * rw + (x as u32 - rx)) * 4) as usize;
+    read.get(i..i + 4).map(|p| [p[0], p[1], p[2], p[3]])
+}
+
+/// The point at `reach` around an icon centred on `c`, `along` a turn from its right: `reach` is
+/// pixels outside its edge, negative inside.
+fn around(c: (f32, f32), along: f32, reach: f32) -> (f32, f32) {
+    let angle = along * std::f32::consts::TAU;
+    let (a, b) = ICON_RADII;
+    (
+        c.0 + angle.cos() * (a + reach),
+        c.1 + angle.sin() * (b + reach),
+    )
+}
+
+/// How far `(dx, dy)` from the centre of an ellipse with radii `(a, b)` lies outside its edge, in
+/// pixels; negative inside. Close to the edge, which is where it is used.
+fn beyond((dx, dy): (f32, f32), (a, b): (f32, f32)) -> f32 {
+    let q = ((dx / a).powi(2) + (dy / b).powi(2)).sqrt();
+    let slope = ((dx / (a * a)).powi(2) + (dy / (b * b)).powi(2)).sqrt() / q.max(f32::EPSILON);
+    (q - 1.0) / slope.max(f32::EPSILON)
+}
+
+/// Whether a read shows the home screen, by the rule PengVIn applies on the card to [`points`].
+pub fn is_home(read: &[u8]) -> bool {
+    let hits = points()
+        .iter()
+        .filter(|p| {
+            at(read, p.x as f32, p.y as f32)
+                .is_some_and(|got| (0..3).all(|c| got[c].abs_diff(p.colour[c]) <= p.tolerance))
+        })
+        .count();
+    hits as u32 >= NEEDED
+}
+
+/// The title's icon with the white ring around it, as `(row, column)`, if a read shows one.
+pub fn selected(read: &[u8]) -> Option<(u8, u8)> {
+    const SAMPLES: usize = 12;
+    let ring = RING_GAP + RING_WIDTH / 2.0;
+    let white = |c: (f32, f32)| {
+        (0..SAMPLES)
+            .filter(|&k| {
+                let (x, y) = around(c, k as f32 / SAMPLES as f32, ring);
+                at(read, x, y).is_some_and(|p| p[..3].iter().all(|&v| v >= 200))
+            })
+            .count()
+    };
+    (0..ROWS)
+        .flat_map(|row| (0..COLUMNS).map(move |column| (row, column)))
+        .map(|spot| (white(centre(spot)), spot))
+        .filter(|&(hits, _)| hits >= SAMPLES * 2 / 3)
+        .max_by_key(|&(hits, _)| hits)
+        .map(|(_, spot)| spot)
+}
 
 /// The points around the home screen's top-left icon, inside its edge, with the icon's colour.
 pub fn points() -> Vec<ScreenPoint> {
@@ -49,6 +132,79 @@ pub fn icon_rect(width: u32, height: u32) -> (u32, u32, u32, u32) {
     (x, y, width, height)
 }
 
+/// `art` with the white ring around it, on a canvas grown to hold the ring: PengTube's icon while
+/// it is selected.
+pub fn ringed(art: &Art) -> Art {
+    let margin = (RING_GAP + RING_WIDTH + 1.0).ceil() as u32;
+    let (width, height) = (art.width + 2 * margin, art.height + 2 * margin);
+    let (a, b) = (
+        ICON_RADII.0 + RING_GAP + RING_WIDTH / 2.0,
+        ICON_RADII.1 + RING_GAP + RING_WIDTH / 2.0,
+    );
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let inside = art.at(
+                i64::from(x) - i64::from(margin),
+                i64::from(y) - i64::from(margin),
+            );
+            if inside[3] > 0 {
+                rgba.extend_from_slice(&inside);
+                continue;
+            }
+            let (dx, dy) = (
+                x as f32 + 0.5 - width as f32 / 2.0,
+                y as f32 + 0.5 - height as f32 / 2.0,
+            );
+            let off = beyond((dx, dy), (a, b));
+            let cover = (RING_WIDTH / 2.0 - off.abs() + 0.5).clamp(0.0, 1.0);
+            let [r, g, b] = RING;
+            rgba.extend_from_slice(&[r, g, b, (cover * 255.0).round() as u8]);
+        }
+    }
+    Art {
+        width,
+        height,
+        rgba,
+    }
+}
+
+/// Pixels to lay over the title's ring around its icon at `spot`, from a read that shows it:
+/// the picture just inside and just outside the ring, blended across it. `(rect, rgba)`.
+pub fn cover(read: &[u8], spot: (u8, u8)) -> ((u32, u32, u32, u32), Vec<u8>) {
+    let c = centre(spot);
+    let (from, to) = (RING_GAP - 1.5, RING_GAP + RING_WIDTH + 2.0);
+    let (inner, outer) = (RING_GAP - 2.0, RING_GAP + RING_WIDTH + 4.0);
+    let reach = to.ceil() + 1.0;
+    let x0 = (c.0 - ICON_RADII.0 - reach).floor();
+    let y0 = (c.1 - ICON_RADII.1 - reach).floor();
+    let width = (2.0 * (ICON_RADII.0 + reach)).ceil() as u32;
+    let height = (2.0 * (ICON_RADII.1 + reach)).ceil() as u32;
+    let (a, b) = ICON_RADII;
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let (px, py) = (x0 + x as f32 + 0.5, y0 + y as f32 + 0.5);
+            let (dx, dy) = (px - c.0, py - c.1);
+            let off = beyond((dx, dy), (a, b));
+            let cover = (off - from + 0.5).min(to - off + 0.5).clamp(0.0, 1.0);
+            if cover == 0.0 {
+                rgba.extend_from_slice(&[0; 4]);
+                continue;
+            }
+            let along = dy.atan2(dx) / std::f32::consts::TAU;
+            let sample = |reach| {
+                let (sx, sy) = around(c, along, reach);
+                at(read, sx, sy).unwrap_or([0, 0, 0, 255])
+            };
+            let (i, o) = (sample(inner), sample(outer));
+            let mean = |k: usize| ((u16::from(i[k]) + u16::from(o[k])) / 2) as u8;
+            rgba.extend_from_slice(&[mean(0), mean(1), mean(2), (cover * 255.0).round() as u8]);
+        }
+    }
+    ((x0 as u32, y0 as u32, width, height), rgba)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -59,16 +215,46 @@ mod tests {
         ((dx / ICON_RADII.0).powi(2) + (dy / ICON_RADII.1).powi(2)).sqrt()
     }
 
-    /// Whether PengVIn would show the icon over `picture`, by the rule it applies on the card.
+    /// The read region with each pixel's colour from `picture(x, y)`, in screen pixels.
+    fn region(picture: &dyn Fn(f32, f32) -> [u8; 3]) -> Vec<u8> {
+        let (rx, ry, rw, rh) = READ;
+        let mut out = Vec::new();
+        for y in ry..ry + rh {
+            for x in rx..rx + rw {
+                let [r, g, b] = picture(x as f32 + 0.5, y as f32 + 0.5);
+                out.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        out
+    }
+
     fn shows(picture: &dyn Fn(f32, f32) -> [u8; 3]) -> bool {
-        let hits = points()
-            .iter()
-            .filter(|p| {
-                let got = picture(p.x as f32 + 0.5, p.y as f32 + 0.5);
-                (0..3).all(|c| got[c].abs_diff(p.colour[c]) <= p.tolerance)
-            })
-            .count();
-        hits as u32 >= NEEDED
+        is_home(&region(picture))
+    }
+
+    const BACKGROUND: [u8; 3] = [82, 56, 70];
+
+    /// How far `(x, y)` lies outside the icon at `spot`, in pixels; negative inside.
+    fn outside(spot: (u8, u8), x: f32, y: f32) -> f32 {
+        let c = centre(spot);
+        beyond((x - c.0, y - c.1), ICON_RADII)
+    }
+
+    /// The home screen's grid on the background, with the title's ring around `ring`.
+    fn grid(ring: Option<(u8, u8)>) -> impl Fn(f32, f32) -> [u8; 3] {
+        move |x, y| {
+            let spots = (0..ROWS).flat_map(|r| (0..COLUMNS).map(move |c| (r, c)));
+            for spot in spots {
+                let off = outside(spot, x, y);
+                if off < 0.0 {
+                    return HOME_COLOUR;
+                }
+                if ring == Some(spot) && (RING_GAP..RING_GAP + RING_WIDTH).contains(&off) {
+                    return RING;
+                }
+            }
+            BACKGROUND
+        }
     }
 
     #[test]
@@ -112,6 +298,69 @@ mod tests {
         ];
         for (name, picture, home) in cases {
             assert_eq!(shows(&*picture), home, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_title_s_selection_is_the_icon_with_the_ring_around_it() {
+        let cases = [
+            ("the first icon", Some((0, 0))),
+            ("inside the grid", Some((1, 2))),
+            ("the last icon", Some((2, 3))),
+            ("no ring", None),
+        ];
+        for (name, ring) in cases {
+            let read = region(&grid(ring));
+            assert!(is_home(&read), "{name}: the home screen");
+            assert_eq!(selected(&read), ring, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_cover_hides_the_title_s_ring_and_leaves_the_rest() {
+        let spot = (1, 2);
+        let read = region(&grid(Some(spot)));
+        let ((x0, y0, width, _), rgba) = cover(&read, spot);
+        let c = centre(spot);
+        let px = |x: f32, y: f32| {
+            let i = (((y as u32 - y0) * width + (x as u32 - x0)) * 4) as usize;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+        let [r, g, b] = BACKGROUND;
+        let on_ring = (c.0, c.1 - ICON_RADII.1 - RING_GAP - RING_WIDTH / 2.0);
+        assert_eq!(px(on_ring.0, on_ring.1), [r, g, b, 255], "on the ring");
+        assert_eq!(px(c.0, c.1)[3], 0, "the icon is left alone");
+        assert_eq!(px(x0 as f32, y0 as f32)[3], 0, "the corner is left alone");
+    }
+
+    #[test]
+    fn the_selected_icon_has_the_white_ring_around_it() {
+        let art = Art {
+            width: 75,
+            height: 85,
+            rgba: [1, 2, 3, 255].repeat(75 * 85),
+        };
+        let ringed = ringed(&art);
+        let (cx, cy) = (i64::from(ringed.width / 2), i64::from(ringed.height / 2));
+        let ring = (RING_GAP + RING_WIDTH / 2.0) as i64;
+        let [r, g, b] = RING;
+        let cases = [
+            ("the middle", (cx, cy), [1, 2, 3, 255]),
+            (
+                "on the ring above",
+                (cx, cy - 42 - ring - 1),
+                [r, g, b, 255],
+            ),
+            (
+                "on the ring to the right",
+                (cx + 37 + ring, cy),
+                [r, g, b, 255],
+            ),
+            ("in the gap", (cx, cy - 42 - 2), [r, g, b, 0]),
+            ("the corner", (0, 0), [r, g, b, 0]),
+        ];
+        for (name, (x, y), want) in cases {
+            assert_eq!(ringed.at(x, y), want, "{name}");
         }
     }
 
