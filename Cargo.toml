@@ -1,0 +1,18 @@
+[package]
+name = "pengtube"
+description = "A YouTube app for the title's in-game phone, as a PengVIn mod"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+pengvin-mod = { git = "https://github.com/lobomfz/PengVIn", package = "pengvin-mod" }
+
+[profile.release]
+panic = "abort"
+lto = true
