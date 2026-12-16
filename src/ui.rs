@@ -173,6 +173,14 @@ impl App {
         if self.typing.is_some() {
             return Action::None;
         }
+        // While the video fills the screen, back turns it back and nothing else moves.
+        if self.turned {
+            if press == nav::BACK {
+                self.turned = false;
+                return Action::Turn;
+            }
+            return Action::None;
+        }
         let last = FIRST_ROW + self.entries.len();
         match press {
             nav::UP if self.spot == SWITCH_SPOT => self.spot = SEARCH_SPOT,
@@ -875,6 +883,25 @@ mod tests {
             None,
             "enter does not repeat"
         );
+    }
+
+    #[test]
+    fn while_the_video_fills_the_screen_only_back_does_anything() {
+        let cases = [
+            ("up", nav::UP, Action::None, true),
+            ("down", nav::DOWN, Action::None, true),
+            ("accept", nav::ACCEPT, Action::None, true),
+            ("back turns it back", nav::BACK, Action::Turn, false),
+        ];
+        for (name, press, want, turned) in cases {
+            let mut app = app_with(5);
+            app.spot = FIRST_ROW + 1;
+            app.play(1);
+            app.turned = true;
+            assert_eq!(app.press(press), want, "{name}");
+            assert_eq!(app.turned, turned, "{name}: turned after");
+            assert_eq!(app.spot, FIRST_ROW + 1, "{name}: the highlight stays");
+        }
     }
 
     #[test]
