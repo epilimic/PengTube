@@ -1,5 +1,5 @@
 name = "PengTube"
 version = "@VERSION@"
-description = "Watch YouTube on the in-game phone: search, autoplay, fullscreen and background play."
+description = "Watch YouTube on the in-game phone: search, autoplay, full screen and background play. Keys: Arrows or D-pad move. Enter or A chooses. Space or X pauses. R or Y turns full screen. Esc, Backspace or B goes back."
 library = "pengtube.so"
 enabled = true
