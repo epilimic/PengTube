@@ -23,6 +23,13 @@ const SEARCH: Rect = Rect {
     width: 480.0,
     height: 52.0,
 };
+/// The penguin button, at the search box's left: PengTube's icon, round on the phone.
+pub const BUTTON: Rect = Rect {
+    x: 24.0,
+    y: 74.0,
+    width: 44.0 * draw::SQUEEZE,
+    height: 44.0,
+};
 const SWITCH: Rect = Rect {
     x: 16.0,
     y: 130.0,
@@ -65,14 +72,18 @@ pub enum Action {
     Play(usize),
     Close,
     Pause,
+    /// Search for penguins, a search picked at random.
+    Penguins,
     /// Whether to play on once PengTube is closed, switched.
     Background(bool),
 }
 
-/// Where the highlight can be: the search box, the switch, or a row of the feed.
-const SEARCH_SPOT: usize = 0;
-const SWITCH_SPOT: usize = 1;
-const FIRST_ROW: usize = 2;
+/// Where the highlight can be: the penguin button and the search box side by side, the switch,
+/// or a row of the feed.
+const PENGUIN_SPOT: usize = 0;
+const SEARCH_SPOT: usize = 1;
+const SWITCH_SPOT: usize = 2;
+const FIRST_ROW: usize = 3;
 
 pub struct App {
     pub query: String,
@@ -159,10 +170,15 @@ impl App {
         }
         let last = FIRST_ROW + self.entries.len();
         match press {
-            nav::UP if self.spot > SEARCH_SPOT => self.spot -= 1,
+            nav::UP if self.spot == SWITCH_SPOT => self.spot = SEARCH_SPOT,
+            nav::UP if self.spot > SWITCH_SPOT => self.spot -= 1,
+            nav::DOWN if self.spot < SWITCH_SPOT => self.spot = SWITCH_SPOT,
             nav::DOWN if self.spot + 1 < last => self.spot += 1,
+            nav::LEFT if self.spot == SEARCH_SPOT => self.spot = PENGUIN_SPOT,
+            nav::RIGHT if self.spot == PENGUIN_SPOT => self.spot = SEARCH_SPOT,
             nav::ACCEPT => {
                 return match self.spot {
+                    PENGUIN_SPOT => Action::Penguins,
                     SEARCH_SPOT => {
                         self.typing = Some(self.query.clone());
                         Action::Redraw
@@ -219,8 +235,9 @@ impl App {
         }
     }
 
-    /// The screen as it is now, over `backdrop`, with the player's name pill at the top.
-    pub fn draw(&self, backdrop: &Art, pill: Option<&Art>) -> Art {
+    /// The screen as it is now, over `backdrop`, with the player's name pill at the top and
+    /// PengTube's icon as the penguin button.
+    pub fn draw(&self, backdrop: &Art, pill: Option<&Art>, icon: Option<&Art>) -> Art {
         let (width, height) = SCREEN;
         let mut canvas = draw::canvas(width, height, [15, 15, 15, 255]);
         let all = (0, i64::from(height));
@@ -238,18 +255,33 @@ impl App {
                 draw::text(&mut canvas, draw::bold(), size, name, (x, 46.0), WHITE, all);
             }
         }
-        self.draw_search(&mut canvas);
+        self.draw_search(&mut canvas, icon);
         self.draw_switch(&mut canvas);
         self.draw_feed(&mut canvas);
         canvas
     }
 
-    fn draw_search(&self, canvas: &mut Art) {
+    fn draw_search(&self, canvas: &mut Art, icon: Option<&Art>) {
         let all = (0, i64::from(SCREEN.1));
         let radius = SEARCH.height / 2.0;
         draw::fill(canvas, SEARCH, radius, FIELD);
+        if let Some(icon) = icon {
+            let x = BUTTON.x + (BUTTON.width - icon.width as f32) / 2.0;
+            let y = BUTTON.y + (BUTTON.height - icon.height as f32) / 2.0;
+            draw::picture(canvas, icon, x.round() as i64, y.round() as i64, all);
+        }
+        if self.spot == PENGUIN_SPOT {
+            let ring = Rect {
+                x: BUTTON.x - 3.0,
+                y: BUTTON.y - 3.0,
+                width: BUTTON.width + 6.0,
+                height: BUTTON.height + 6.0,
+            };
+            draw::outline(canvas, ring, ring.height / 2.0, 2.5, WHITE);
+        }
         let size = 22.0;
-        let room = SEARCH.width - 48.0;
+        let left = BUTTON.x + BUTTON.width + 14.0;
+        let room = SEARCH.x + SEARCH.width - left - 24.0;
         let (shown, colour) = match &self.typing {
             Some(typing) => {
                 // The end of what is typed shows, then the cursor.
@@ -266,7 +298,7 @@ impl App {
             }
         };
         let baseline = SEARCH.y + SEARCH.height / 2.0 + 8.0;
-        let at = (SEARCH.x + 24.0, baseline);
+        let at = (left, baseline);
         draw::text(canvas, draw::regular(), size, &shown, at, colour, all);
         if self.typing.is_some() {
             draw::outline(canvas, SEARCH, radius, 2.5, RED);
@@ -456,8 +488,9 @@ impl Repeat {
     }
 }
 
-/// Searches for penguins, one picked at random the first time PengTube opens.
-pub const PENGUINS: [&str; 100] = [
+/// Searches for penguins: one picked at random the first time PengTube opens, and each time the
+/// penguin button is pressed.
+pub const PENGUINS: [&str; 150] = [
     "penguin videos",
     "funny penguins",
     "baby penguins",
@@ -558,6 +591,56 @@ pub const PENGUINS: [&str; 100] = [
     "penguin migration",
     "penguin highway",
     "penguin rush hour",
+    "penguin waddle compilation",
+    "penguin chick feeding time",
+    "penguin slips on ice",
+    "penguin tobogganing",
+    "penguin pool party",
+    "penguin sunbathing",
+    "penguin with backpack",
+    "penguin chases butterfly",
+    "penguin meets snowman",
+    "penguin plays with ball",
+    "penguin bubble play",
+    "penguins watching tv",
+    "penguin painting",
+    "penguin birthday",
+    "penguin snack time",
+    "penguin eats fish",
+    "penguin waddle race",
+    "penguin jumps out of water",
+    "penguin porpoising",
+    "penguin waves crashing",
+    "penguins on iceberg",
+    "emperor penguin dads",
+    "king penguin chicks",
+    "gentoo penguin nest",
+    "penguin stone stealing",
+    "penguin gets tickled",
+    "penguin sneeze",
+    "penguin hiccups",
+    "penguin head tilt",
+    "penguin flapping wings",
+    "penguin trying to fly",
+    "penguin zoomies",
+    "penguin tantrum",
+    "penguin scolds",
+    "penguin wakes up",
+    "penguin night walk",
+    "penguin sunrise",
+    "penguin snow day",
+    "penguins in the wild",
+    "penguin wildlife film",
+    "penguin bbc earth",
+    "penguin national geographic",
+    "penguin vlog",
+    "penguin pet",
+    "penguin hotel",
+    "penguin in a sweater",
+    "penguin knitted jumpers",
+    "penguin oil spill rescue",
+    "penguin hospital",
+    "penguin release back to sea",
 ];
 
 #[cfg(test)]
@@ -589,6 +672,42 @@ mod tests {
                 nav::DOWN,
                 SWITCH_SPOT,
             ),
+            (
+                "down from the penguin button",
+                PENGUIN_SPOT,
+                nav::DOWN,
+                SWITCH_SPOT,
+            ),
+            (
+                "left to the penguin button",
+                SEARCH_SPOT,
+                nav::LEFT,
+                PENGUIN_SPOT,
+            ),
+            (
+                "right back to the search box",
+                PENGUIN_SPOT,
+                nav::RIGHT,
+                SEARCH_SPOT,
+            ),
+            (
+                "up from the switch to the search box",
+                SWITCH_SPOT,
+                nav::UP,
+                SEARCH_SPOT,
+            ),
+            (
+                "not above the penguin button",
+                PENGUIN_SPOT,
+                nav::UP,
+                PENGUIN_SPOT,
+            ),
+            (
+                "not above the search box",
+                SEARCH_SPOT,
+                nav::UP,
+                SEARCH_SPOT,
+            ),
             ("down onto the feed", SWITCH_SPOT, nav::DOWN, FIRST_ROW),
             ("down the feed", FIRST_ROW, nav::DOWN, FIRST_ROW + 1),
             (
@@ -599,12 +718,11 @@ mod tests {
             ),
             ("up to the switch", FIRST_ROW, nav::UP, SWITCH_SPOT),
             (
-                "not above the search box",
-                SEARCH_SPOT,
-                nav::UP,
-                SEARCH_SPOT,
+                "sideways does nothing in the feed",
+                FIRST_ROW,
+                nav::LEFT,
+                FIRST_ROW,
             ),
-            ("sideways does nothing", FIRST_ROW, nav::LEFT, FIRST_ROW),
         ];
         for (name, from, press, want) in cases {
             let mut app = app_with(5);
@@ -620,6 +738,11 @@ mod tests {
             ("a row plays", FIRST_ROW + 2, Action::Play(2)),
             ("the switch switches", SWITCH_SPOT, Action::Background(true)),
             ("the search box takes typing", SEARCH_SPOT, Action::Redraw),
+            (
+                "the penguin button searches",
+                PENGUIN_SPOT,
+                Action::Penguins,
+            ),
         ];
         for (name, spot, want) in cases {
             let mut app = app_with(5);
@@ -755,11 +878,12 @@ mod tests {
     fn the_screen_draws_with_and_without_a_video() {
         let backdrop = draw::canvas(SCREEN.0, SCREEN.1, [15, 15, 15, 255]);
         let mut app = app_with(12);
-        let still = app.draw(&backdrop, None);
+        let still = app.draw(&backdrop, None, None);
         app.play(0);
-        let playing = app.draw(&backdrop, None);
+        let playing = app.draw(&backdrop, None, None);
         assert_eq!(still.rgba.len(), (SCREEN.0 * SCREEN.1 * 4) as usize);
         assert_ne!(still.rgba, playing.rgba, "the feed moves under the video");
+        assert!(PENGUINS.len() >= 100, "at least a hundred penguin searches");
         let mut names = PENGUINS.to_vec();
         names.sort_unstable();
         names.dedup();

@@ -18,6 +18,8 @@ static SAVED: OnceLock<PathBuf> = OnceLock::new();
 /// The screen's backdrop, and the player's name pill sized for the top.
 static BACKDROP: OnceLock<Art> = OnceLock::new();
 static PILL: OnceLock<Option<Art>> = OnceLock::new();
+/// PengTube's icon, sized for the penguin button.
+static ICON: OnceLock<Art> = OnceLock::new();
 /// The watchers that paint the screen and the video.
 static SCREEN: AtomicU64 = AtomicU64::new(0);
 pub static VIDEO: AtomicU64 = AtomicU64::new(0);
@@ -40,13 +42,21 @@ pub static PLAYING: Mutex<Playing> = Mutex::new(Playing {
 });
 
 /// Sets the screen up at load: `saved` is where the search and the switch are kept.
-pub fn start(saved: PathBuf, backdrop: Art, pill: Option<&Art>, screen: u64, video: u64) {
+pub fn start(
+    saved: PathBuf,
+    backdrop: Art,
+    pill: Option<&Art>,
+    icon: &Art,
+    (screen, video): (u64, u64),
+) {
     let text = std::fs::read_to_string(&saved).unwrap_or_default();
-    let query = setting(&text, "search").unwrap_or_else(|| random_penguins().to_string());
+    let query = setting(&text, "search").unwrap_or_else(|| random_penguins("").to_string());
     let background = setting(&text, "background").is_some_and(|v| v == "on");
     let _ = SAVED.set(saved);
     let _ = BACKDROP.set(backdrop);
     let _ = PILL.set(pill.map(fit_pill));
+    let (width, height) = (ui::BUTTON.width.round() as u32, ui::BUTTON.height as u32);
+    let _ = ICON.set(art::resize(icon, width, height));
     SCREEN.store(screen, Ordering::Release);
     VIDEO.store(video, Ordering::Release);
     *lock() = Some(App::new(query, background));
@@ -67,11 +77,27 @@ fn fit_pill(pill: &Art) -> Art {
     art::resize(pill, width, height)
 }
 
-fn random_penguins() -> &'static str {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos() as usize);
-    ui::PENGUINS[(nanos ^ std::process::id() as usize) % ui::PENGUINS.len()]
+/// A penguin search picked at random, other than `not`.
+fn random_penguins(not: &str) -> &'static str {
+    static STATE: AtomicU64 = AtomicU64::new(0);
+    let mut x = STATE.load(Ordering::Relaxed);
+    if x == 0 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos() as u64);
+        x = nanos ^ (u64::from(std::process::id()) << 32) | 1;
+    }
+    loop {
+        // xorshift64
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let pick = ui::PENGUINS[(x % ui::PENGUINS.len() as u64) as usize];
+        if pick != not {
+            STATE.store(x, Ordering::Relaxed);
+            return pick;
+        }
+    }
 }
 
 /// A `name = value` line's value from the saved settings.
@@ -101,7 +127,7 @@ fn redraw(session: &Session, app: &App) {
         return;
     };
     let pill = PILL.get().and_then(Option::as_ref);
-    let canvas = app.draw(backdrop, pill);
+    let canvas = app.draw(backdrop, pill, ICON.get());
     let (width, height) = ui::SCREEN;
     session.screens.paint_when(
         SCREEN.load(Ordering::Acquire),
@@ -240,6 +266,11 @@ fn act(app: &mut App, press: impl FnOnce(&mut App) -> Action) -> bool {
             }
         }
         Action::Background(_) => save(app),
+        Action::Penguins => {
+            app.query = random_penguins(&app.query).to_string();
+            save(app);
+            search(app, app.query.clone());
+        }
         Action::Close => return true,
     }
     false
@@ -301,6 +332,16 @@ fn search(app: &mut App, query: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_penguin_button_never_picks_the_search_already_shown() {
+        let mut last = random_penguins("");
+        for _ in 0..500 {
+            let next = random_penguins(last);
+            assert_ne!(next, last);
+            last = next;
+        }
+    }
 
     #[test]
     fn saved_settings_are_read_back() {

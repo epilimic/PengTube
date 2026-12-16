@@ -186,7 +186,7 @@ pub unsafe extern "C" fn pengvin_mod_v2(
             ini.with_file_name(format!("{stem}-state.txt"))
         },
     );
-    app::start(saved, app_art, pill_art.as_ref(), app, video);
+    app::start(saved, app_art, pill_art.as_ref(), &icon_art, (app, video));
     let ringed = art::over(&icon_art, &ring_art);
     let _ = ART.set((icon_art, ringed, pill_art));
     if !paint_icon(session, false) {
