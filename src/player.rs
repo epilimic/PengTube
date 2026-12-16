@@ -1,6 +1,9 @@
 //! Playing a video on the phone: `yt-dlp` finds the video's stream, one `ffmpeg` decodes its
 //! picture into frames PengTube paints on the phone's screen, and another decodes its sound into
 //! one of PengVIn's mod audio streams. The pictures follow the sound's clock.
+//!
+//! The title runs without network, and so does what it starts; the user's service manager runs
+//! these programs outside it when there is one.
 
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
@@ -116,7 +119,7 @@ fn play(
         &[]
     };
     let ffmpeg = |args: &[&str]| -> Result<Child, String> {
-        Command::new("ffmpeg")
+        outside("ffmpeg")
             .args(["-nostdin", "-loglevel", "error"])
             .args(reconnect)
             .args(["-i", &url])
@@ -174,6 +177,23 @@ fn play(
     Ok(())
 }
 
+/// `program`, run by the user's service manager when there is one, so that it has the network
+/// the title does not. Its output still comes back through the pipes given to it.
+fn outside(program: &str) -> Command {
+    static MANAGER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let manager = *MANAGER.get_or_init(|| {
+        std::env::var_os("PATH").is_some_and(|path| {
+            std::env::split_paths(&path).any(|d| d.join("systemd-run").is_file())
+        })
+    });
+    if !manager {
+        return Command::new(program);
+    }
+    let mut command = Command::new("systemd-run");
+    command.args(["--user", "--pipe", "--quiet", "--collect", "--", program]);
+    command
+}
+
 /// Looks `what` up with yt-dlp: a link, or words to search for. The video's title and stream, or
 /// `None` when PengTube closed first.
 fn find(
@@ -189,8 +209,8 @@ fn find(
     };
     session.host.log(&format!("PengTube: looking up {target}"));
     let began = Instant::now();
-    let mut finder = Command::new("yt-dlp")
-        .args(["--verbose", "--no-playlist", "-f", "18/b[height<=480]/b"])
+    let mut finder = outside("yt-dlp")
+        .args(["--no-playlist", "-f", "18/b[height<=480]/b"])
         .args(["--print", "title", "--print", "urls"])
         .arg(&target)
         .stdin(Stdio::null())
