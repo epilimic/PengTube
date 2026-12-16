@@ -62,6 +62,7 @@ fn entries(text: &str) -> Vec<Entry> {
                 title,
                 channel: channel.to_string(),
                 length: seconds.map(length).unwrap_or_default(),
+                seconds,
                 thumb: None,
             })
         })

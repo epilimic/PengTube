@@ -49,7 +49,7 @@ const LONGEST: usize = 80;
 
 const WHITE: [u8; 4] = [249, 249, 249, 255];
 const GREY: [u8; 4] = [170, 170, 170, 255];
-const RED: [u8; 4] = [230, 33, 23, 255];
+pub const RED: [u8; 4] = [230, 33, 23, 255];
 const FIELD: [u8; 4] = [40, 40, 40, 255];
 
 /// A video the search found.
@@ -58,6 +58,8 @@ pub struct Entry {
     pub title: String,
     pub channel: String,
     pub length: String,
+    /// How long it is, if YouTube says.
+    pub seconds: Option<f64>,
     pub thumb: Option<Art>,
 }
 
@@ -549,6 +551,7 @@ mod tests {
             title: format!("video {id}"),
             channel: "someone".into(),
             length: "1:00".into(),
+            seconds: None,
             thumb: None,
         }
     }

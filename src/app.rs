@@ -290,7 +290,7 @@ fn act(app: &mut App, press: impl FnOnce(&mut App) -> Action) -> bool {
                 return false;
             };
             let link = format!("https://www.youtube.com/watch?v={}", entry.id);
-            let id = entry.id.clone();
+            let (id, seconds) = (entry.id.clone(), entry.seconds);
             app.play(index);
             let mut playing = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
             // The old one stops before the new one starts.
@@ -298,7 +298,8 @@ fn act(app: &mut App, press: impl FnOnce(&mut App) -> Action) -> bool {
             playing.paused_by_closing = false;
             let video = VIDEO.load(Ordering::Acquire);
             let ended = Box::new(move || finished(&id));
-            playing.player = Some(player::Player::start(video, link, app.turned, ended));
+            let start = player::Player::start(video, link, app.turned, seconds, ended);
+            playing.player = Some(start);
         }
         Action::Pause => {
             let playing = PLAYING.lock().unwrap_or_else(|e| e.into_inner());

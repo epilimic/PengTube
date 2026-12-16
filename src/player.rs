@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use pengvin_mod::session::Session;
 
-use crate::ui::{SCREEN, VIDEO, VIDEO_AT};
+use crate::ui::{RED, SCREEN, VIDEO, VIDEO_AT};
 use crate::{home, launch};
 
 /// Frames a second.
@@ -75,12 +75,13 @@ struct Clock {
 
 impl Player {
     /// Starts playing `what`: a file, a link, or words to search for. `screen` paints the picture,
-    /// `turned` to fill the screen. `ended` is called if it plays to its end without being
-    /// stopped.
+    /// `turned` to fill the screen. `length`, in seconds, fills a bar under the picture as it
+    /// plays. `ended` is called if it plays to its end without being stopped.
     pub fn start(
         screen: u64,
         what: String,
         turned: bool,
+        length: Option<f64>,
         ended: Box<dyn FnOnce() + Send>,
     ) -> Player {
         let player = Player {
@@ -101,7 +102,7 @@ impl Player {
                 let Some(session) = crate::session() else {
                     return;
                 };
-                match play(session, screen, &what, &flags) {
+                match play(session, screen, &what, length, &flags) {
                     _ if flags.stopped() => {}
                     Ok(true) => ended(),
                     Ok(false) => {}
@@ -136,7 +137,13 @@ fn log_lines(name: &'static str, from: File, most: usize) -> std::thread::JoinHa
 }
 
 /// Plays `what` until it ends or is stopped. Whether any of it played.
-fn play(session: &'static Session, screen: u64, what: &str, flags: &Flags) -> Result<bool, String> {
+fn play(
+    session: &'static Session,
+    screen: u64,
+    what: &str,
+    length: Option<f64>,
+    flags: &Flags,
+) -> Result<bool, String> {
     // A file on this computer plays as it is; anything else yt-dlp fetches from YouTube, a link
     // or the first video words find, and hands to ffmpeg as it comes.
     let file = std::path::Path::new(what).is_file();
@@ -200,7 +207,7 @@ fn play(session: &'static Session, screen: u64, what: &str, flags: &Flags) -> Re
             }
         })
         .map_err(|e| e.to_string())?;
-    let shown = show_pictures(session, screen, frames, &clock, flags);
+    let shown = show_pictures(session, screen, frames, length, &clock, flags);
     // The sound plays out before anything plays next.
     let _ = sound.join();
     Ok(shown > 0 || clock.written.load(Ordering::Acquire) > 0)
@@ -286,11 +293,13 @@ fn heard(session: &Session, clock: &Clock) -> Option<f64> {
 }
 
 /// Paints each decoded frame when the sound reaches it, skipping frames that are already late:
-/// at its place under the search, or turned to fill the screen. How many frames came.
+/// at its place under the search with a bar of how much has played, or turned to fill the screen.
+/// How many frames came.
 fn show_pictures(
     session: &Session,
     screen: u64,
     from: Receiver<Vec<u8>>,
+    length: Option<f64>,
     clock: &Clock,
     flags: &Flags,
 ) -> u64 {
@@ -299,9 +308,10 @@ fn show_pictures(
     let mut index = 0u64;
     let mut painted = false;
     let mut turned = Vec::new();
-    // The frame on the screen, and whether it was painted turned.
-    let mut last: Option<(Vec<u8>, bool)> = None;
-    let mut paint = |frame: &[u8], turn: bool| {
+    let mut barred = Vec::new();
+    // The frame on the screen, when it is due, and whether it was painted turned.
+    let mut last: Option<(Vec<u8>, f64, bool)> = None;
+    let mut paint = |frame: &[u8], due: f64, turn: bool| {
         if turn {
             turn_to_fill(frame, VIDEO, &mut turned);
             let (width, height) = SCREEN;
@@ -311,6 +321,15 @@ fn show_pictures(
                 .paint_when(screen, 0, rect, &turned, 0, &when, home::NEEDED);
         } else {
             let rect = (VIDEO_AT.0, VIDEO_AT.1, VIDEO.0, VIDEO.1);
+            let frame = match length {
+                Some(length) if length > 0.0 => {
+                    barred.clear();
+                    barred.extend_from_slice(frame);
+                    progress(&mut barred, VIDEO, due / length);
+                    &barred[..]
+                }
+                _ => frame,
+            };
             session
                 .screens
                 .paint_when(screen, 0, rect, frame, 0, &when, home::NEEDED);
@@ -330,11 +349,11 @@ fn show_pictures(
             if flags.paused() {
                 // Turning while paused turns the frame on the screen.
                 let turn = flags.turned();
-                if let Some((frame, was)) = last.as_mut()
+                if let Some((frame, due, was)) = last.as_mut()
                     && *was != turn
                     && painted
                 {
-                    paint(frame, turn);
+                    paint(frame, *due, turn);
                     *was = turn;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -354,8 +373,8 @@ fn show_pictures(
         let shown = flags.shown.load(Ordering::Acquire);
         if shown && !late {
             let turn = flags.turned();
-            paint(&frame, turn);
-            last = Some((frame, turn));
+            paint(&frame, due, turn);
+            last = Some((frame, due, turn));
             painted = true;
         } else if !shown && painted {
             clear();
@@ -365,6 +384,23 @@ fn show_pictures(
     // A frame painted after PengTube closed would stay; the last word is to paint nothing.
     clear();
     index
+}
+
+/// How tall the bar under the picture is, in pixels.
+const BAR: usize = 5;
+
+/// Draws a bar along the bottom of `frame`, `size` pixels, red as far as `done` of the way across
+/// and grey after.
+fn progress(frame: &mut [u8], size: (u32, u32), done: f64) {
+    let (width, height) = (size.0 as usize, size.1 as usize);
+    let reached = (done.clamp(0.0, 1.0) * width as f64).round() as usize;
+    for y in height.saturating_sub(BAR)..height {
+        for x in 0..width {
+            let colour = if x < reached { RED } else { [90, 90, 90, 255] };
+            let i = (y * width + x) * 4;
+            frame[i..i + 4].copy_from_slice(&colour);
+        }
+    }
 }
 
 /// `frame`, `size` pixels as the phone shows them at 16:9, turned a quarter to the right so its
@@ -400,6 +436,36 @@ fn turn_to_fill(frame: &[u8], size: (u32, u32), out: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_bar_under_the_picture_is_red_as_far_as_it_has_played() {
+        const GREY: [u8; 4] = [90, 90, 90, 255];
+        const PICTURE: [u8; 4] = [1, 2, 3, 255];
+        let size = (10, 8);
+        let cases = [
+            ("at the start", 0.0, 0),
+            ("half way", 0.5, 5),
+            ("at the end", 1.0, 10),
+            ("past the end", 1.5, 10),
+        ];
+        for (name, done, red) in cases {
+            let mut frame = PICTURE.repeat(10 * 8);
+            progress(&mut frame, size, done);
+            for y in 0..8 {
+                for x in 0..10 {
+                    let i = (y * 10 + x) * 4;
+                    let want = if y < 8 - BAR {
+                        PICTURE
+                    } else if x < red {
+                        RED
+                    } else {
+                        GREY
+                    };
+                    assert_eq!(frame[i..i + 4], want, "{name}: at {x},{y}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_turned_frame_fills_the_screen_with_its_top_down_the_right_edge() {
