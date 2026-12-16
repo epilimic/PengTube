@@ -78,26 +78,55 @@ fn fit_pill(pill: &Art) -> Art {
     art::resize(pill, width, height)
 }
 
-/// A penguin search picked at random, other than `not`.
+/// A penguin search picked at random, other than `not`: every search comes once before any
+/// comes again.
 fn random_penguins(not: &str) -> &'static str {
-    static STATE: AtomicU64 = AtomicU64::new(0);
-    let mut x = STATE.load(Ordering::Relaxed);
-    if x == 0 {
+    static DECK: Mutex<Option<Deck>> = Mutex::new(None);
+    let mut deck = DECK.lock().unwrap_or_else(|e| e.into_inner());
+    deck.get_or_insert_with(|| {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(1, |d| d.as_nanos() as u64);
-        x = nanos ^ (u64::from(std::process::id()) << 32) | 1;
-    }
-    loop {
-        // xorshift64
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        let pick = ui::PENGUINS[(x % ui::PENGUINS.len() as u64) as usize];
-        if pick != not {
-            STATE.store(x, Ordering::Relaxed);
-            return pick;
+        Deck::new(nanos ^ (u64::from(std::process::id()) << 32))
+    })
+    .next(not)
+}
+
+/// The penguin searches in a shuffled order, shuffled again once all have come.
+struct Deck {
+    random: u64,
+    left: Vec<&'static str>,
+}
+
+impl Deck {
+    fn new(seed: u64) -> Deck {
+        Deck {
+            random: seed | 1,
+            left: Vec::new(),
         }
+    }
+
+    fn next(&mut self, not: &str) -> &'static str {
+        if self.left.is_empty() {
+            self.left = ui::PENGUINS.to_vec();
+            for i in (1..self.left.len()).rev() {
+                let j = (self.random() % (i as u64 + 1)) as usize;
+                self.left.swap(i, j);
+            }
+        }
+        let last = self.left.len() - 1;
+        if self.left[last] == not && last > 0 {
+            self.left.swap(last, 0);
+        }
+        self.left.pop().unwrap_or(ui::PENGUINS[0])
+    }
+
+    /// xorshift64
+    fn random(&mut self) -> u64 {
+        self.random ^= self.random << 13;
+        self.random ^= self.random >> 7;
+        self.random ^= self.random << 17;
+        self.random
     }
 }
 
@@ -338,12 +367,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_penguin_button_never_picks_the_search_already_shown() {
-        let mut last = random_penguins("");
-        for _ in 0..500 {
-            let next = random_penguins(last);
-            assert_ne!(next, last);
-            last = next;
+    fn the_penguin_button_shows_every_search_once_before_any_again() {
+        let mut deck = Deck::new(7);
+        let mut last = ui::PENGUINS[3];
+        for round in 0..4 {
+            let mut seen = std::collections::HashSet::new();
+            for _ in 0..ui::PENGUINS.len() {
+                let next = deck.next(last);
+                assert_ne!(next, last, "round {round}: the search already shown");
+                assert!(seen.insert(next), "round {round}: {next} came twice");
+                last = next;
+            }
         }
     }
 

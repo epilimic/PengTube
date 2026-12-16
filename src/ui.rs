@@ -154,7 +154,10 @@ impl App {
         self.note = entries.is_empty().then(|| "Nothing found".to_string());
         self.entries = entries;
         self.top = 0;
-        self.spot = if self.entries.is_empty() {
+        // The penguin button keeps the highlight, so it can be pressed again for another search.
+        self.spot = if self.spot == PENGUIN_SPOT {
+            PENGUIN_SPOT
+        } else if self.entries.is_empty() {
             SEARCH_SPOT
         } else {
             FIRST_ROW
@@ -511,14 +514,14 @@ impl Repeat {
 /// Searches for penguins: one picked at random the first time PengTube opens, and each time the
 /// penguin button is pressed.
 pub const PENGUINS: [&str; 150] = [
-    "penguin videos",
+    "penguin asmr",
     "funny penguins",
     "baby penguins",
     "emperor penguins",
     "penguin march",
-    "penguin slide",
-    "penguin chick",
-    "penguins waddling",
+    "penguin on a treadmill",
+    "penguin feet",
+    "how penguins stay warm",
     "penguin colony",
     "king penguins",
     "gentoo penguins",
@@ -537,18 +540,18 @@ pub const PENGUINS: [&str; 150] = [
     "penguins swimming",
     "penguins underwater",
     "penguin dive",
-    "penguins jumping",
+    "penguin lullaby",
     "penguin falls over",
     "penguin fails",
     "penguins in snow",
     "penguin parade",
     "penguin huddle",
-    "penguin feeding",
+    "penguin climbs a cliff",
     "penguin pebble gift",
     "penguin dance",
     "penguin sounds",
-    "penguin noises",
-    "penguin calls",
+    "penguin lego build",
+    "penguin origami",
     "penguin family",
     "penguin parents",
     "penguin egg hatching",
@@ -556,29 +559,29 @@ pub const PENGUINS: [&str; 150] = [
     "penguin aquarium",
     "zoo penguins",
     "penguin keeper",
-    "penguin walk",
-    "penguin tickles",
-    "penguin hugs",
+    "penguin plush unboxing",
+    "penguin drawing tutorial",
+    "penguin meets kids",
     "penguin vs seal",
     "penguins antarctica",
     "antarctic wildlife",
     "penguin island",
     "penguin beach",
     "penguin rescue",
-    "penguin rehab",
-    "penguin cam",
+    "penguin 3d animation",
+    "penguin scientists tagging",
     "penguin live cam",
-    "penguin bloopers",
+    "penguin science explained",
     "penguins being silly",
     "cute penguins",
     "penguin compilation",
     "penguin cuddles",
     "penguin facts",
-    "penguin ice slide",
+    "penguin feather close up",
     "penguin belly slide",
-    "tobogganing penguins",
+    "penguin vs drone",
     "penguin chase",
-    "penguin steals",
+    "penguin cake decorating",
     "penguin pebble theft",
     "penguins and puffins",
     "penguin field trip",
@@ -591,7 +594,7 @@ pub const PENGUINS: [&str; 150] = [
     "penguin snowstorm",
     "penguins in rain",
     "penguin molting",
-    "fluffy penguin chick",
+    "penguin research station",
     "giant penguin chick",
     "penguin first swim",
     "penguin learns to swim",
@@ -605,15 +608,15 @@ pub const PENGUINS: [&str; 150] = [
     "penguin talking",
     "penguin argument",
     "penguins fighting",
-    "penguin love",
+    "penguin courtship",
     "penguin couple",
     "penguin reunion",
     "penguin migration",
     "penguin highway",
     "penguin rush hour",
-    "penguin waddle compilation",
+    "penguin crochet",
     "penguin chick feeding time",
-    "penguin slips on ice",
+    "penguin in the city",
     "penguin tobogganing",
     "penguin pool party",
     "penguin sunbathing",
@@ -625,7 +628,7 @@ pub const PENGUINS: [&str; 150] = [
     "penguins watching tv",
     "penguin painting",
     "penguin birthday",
-    "penguin snack time",
+    "penguin climbing stairs",
     "penguin eats fish",
     "penguin waddle race",
     "penguin jumps out of water",
@@ -635,7 +638,7 @@ pub const PENGUINS: [&str; 150] = [
     "emperor penguin dads",
     "king penguin chicks",
     "gentoo penguin nest",
-    "penguin stone stealing",
+    "penguin fossil",
     "penguin gets tickled",
     "penguin sneeze",
     "penguin hiccups",
@@ -650,7 +653,7 @@ pub const PENGUINS: [&str; 150] = [
     "penguin sunrise",
     "penguin snow day",
     "penguins in the wild",
-    "penguin wildlife film",
+    "penguin evolution",
     "penguin bbc earth",
     "penguin national geographic",
     "penguin vlog",
@@ -771,6 +774,22 @@ mod tests {
         }
         let mut app = app_with(5);
         assert_eq!(app.press(nav::BACK), Action::Close, "back closes");
+    }
+
+    #[test]
+    fn new_results_keep_the_highlight_only_on_the_penguin_button() {
+        let cases = [
+            ("penguin button, results", PENGUIN_SPOT, 5, PENGUIN_SPOT),
+            ("penguin button, nothing", PENGUIN_SPOT, 0, PENGUIN_SPOT),
+            ("search box, results", SEARCH_SPOT, 5, FIRST_ROW),
+            ("search box, nothing", SEARCH_SPOT, 0, SEARCH_SPOT),
+        ];
+        for (name, spot, rows, want) in cases {
+            let mut app = app_with(5);
+            app.spot = spot;
+            app.found((0..rows).map(|n| entry(&n.to_string())).collect());
+            assert_eq!(app.spot, want, "{name}");
+        }
     }
 
     #[test]
