@@ -8,14 +8,15 @@
 mod art;
 mod home;
 mod nav;
+mod steer;
 
 use std::ffi::{CStr, c_char};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use pengvin_mod::Install;
-use pengvin_mod::session::{Init, Listeners, ScreenPaint, ScreenWatcher, Session};
+use pengvin_mod::session::{Init, Listeners, Pad, ScreenPaint, ScreenWatcher, Session};
 
 /// The oldest mod interface PengTube runs on: 2.7, the first with `Screens`.
 const MINOR: u16 = 7;
@@ -35,8 +36,11 @@ struct Phone {
     home: bool,
     title: Option<(u8, u8)>,
     read: Vec<u8>,
-    /// Whether the ringed icon and the cover are painted.
+    /// Whether the ringed icon is painted, and the title's icon whose ring is covered.
     painted: bool,
+    covered: Option<(u8, u8)>,
+    /// Presses PengTube is making for the player to move the title's selection.
+    steer: Option<steer::Steer>,
 }
 
 static PHONE: Mutex<Phone> = Mutex::new(Phone {
@@ -45,7 +49,14 @@ static PHONE: Mutex<Phone> = Mutex::new(Phone {
     title: None,
     read: Vec::new(),
     painted: false,
+    covered: None,
+    steer: None,
 });
+
+/// The pad buttons PengTube is pressing for the player, and whether it is steering at all: while
+/// it is, the pad's left and right are its own presses, not the player's.
+static PAD_PRESSED: AtomicU32 = AtomicU32::new(0);
+static STEERING: AtomicU8 = AtomicU8::new(0);
 
 /// The keyboard's presses hidden from the title, as `nav` bits.
 static KEYS_HIDDEN: AtomicU8 = AtomicU8::new(0);
@@ -119,6 +130,8 @@ pub unsafe extern "C" fn pengvin_mod_v2(
             .log("PengTube: PengVIn refused the icon for the phone's home screen");
     }
     listeners.input.pad = Some(on_pad);
+    listeners.gamepad_mut = Some(on_gamepad);
+    listeners.tick = Some(on_tick);
     listeners.input.keys = Some(on_keys);
     listeners.input.captures = Some(captures);
     listeners.shutdown = Some(shutdown);
@@ -171,13 +184,17 @@ fn paint_icon(session: &Session, selected: bool) -> bool {
 /// title's ring hidden while PengTube's icon is selected, or neither.
 fn show(session: &Session, phone: &mut Phone) {
     let selected = phone.nav.ours && phone.home;
-    if selected == phone.painted {
+    if selected != phone.painted {
+        phone.painted = selected;
+        paint_icon(session, selected);
+    }
+    let want = phone.title.filter(|_| selected);
+    if want == phone.covered {
         return;
     }
-    phone.painted = selected;
-    paint_icon(session, selected);
+    phone.covered = want;
     let cover = COVER.load(Ordering::Acquire);
-    match phone.title.filter(|_| selected) {
+    match want {
         Some(spot) => {
             let (rect, rgba) = home::cover(&phone.read, spot);
             session.screens.paint_when(
@@ -208,16 +225,17 @@ unsafe extern "C" fn on_read(_user: usize, _screen: u64, rgba: *const u8, len: u
     phone.home = home::is_home(read);
     if !phone.home {
         phone.nav.ours = false;
-    } else if !phone.painted {
-        // While PengTube's icon is selected the title's ring stays where it was; keep the read
-        // the cover was made from.
+    } else {
+        // A press can select PengTube's icon before a read shows where the title's selection
+        // went, so reads go on correcting it; while PengTube's icon is selected a read that shows
+        // no ring keeps the last one seen.
         let title = home::selected(read);
-        if title != phone.title {
+        if title != phone.title && (title.is_some() || !phone.painted) {
             note_selection(session, title, read);
+            phone.title = title;
+            phone.read.clear();
+            phone.read.extend_from_slice(read);
         }
-        phone.title = title;
-        phone.read.clear();
-        phone.read.extend_from_slice(read);
     }
     show(session, &mut phone);
 }
@@ -243,10 +261,21 @@ fn poll(source: usize, down: u8) -> u8 {
     let mut phone = PHONE.lock().unwrap_or_else(|e| e.into_inner());
     let (title, home) = (phone.title, phone.home);
     let (hidden, moved) = phone.nav.poll(source, down, title, LAST, home);
-    if moved == nav::Moved::Accepted {
-        session
-            .host
-            .log("PengTube: selected; opening comes in a later step");
+    match moved {
+        nav::Moved::Accepted => {
+            session
+                .host
+                .log("PengTube: selected; opening comes in a later step");
+        }
+        nav::Moved::Out(press @ (nav::UP | nav::LEFT)) => {
+            // Up lands on the last row's first icon and left on its last, as the carousel would.
+            let target = if press == nav::UP { 0 } else { LAST.1 };
+            phone.steer = title
+                .filter(|&(row, _)| row == LAST.0)
+                .and_then(|(_, column)| steer::Steer::toward(source, column, target));
+            STEERING.store(u8::from(phone.steer.is_some()), Ordering::Release);
+        }
+        _ => {}
     }
     show(session, &mut phone);
     hidden
@@ -269,7 +298,60 @@ const KEYS: [(u8, u8); 5] = [
     (0x0d, nav::ACCEPT),
 ];
 
+/// The pad's left and right, which are PengTube's own presses while it steers.
+const PAD_SIDEWAYS: u32 = 0x100 | 0x200;
+
+/// A title frame: the next of the presses PengTube makes for the player, if it is making any.
+extern "C" fn on_tick(_frame: u32, _elapsed: f64, _player: bool) {
+    let Some(Shared(session)) = SESSION.get() else {
+        return;
+    };
+    let mut phone = PHONE.lock().unwrap_or_else(|e| e.into_inner());
+    let column = phone
+        .title
+        .filter(|&(row, _)| row == LAST.0)
+        .map(|(_, column)| column);
+    let Some(steer) = phone.steer.as_mut() else {
+        return;
+    };
+    let source = steer.source;
+    let (press, down) = match steer.frame(column) {
+        steer::Act::Press(press) => (press, true),
+        steer::Act::Release(press) => (press, false),
+        steer::Act::Wait => return,
+        steer::Act::Done => {
+            phone.steer = None;
+            PAD_PRESSED.store(0, Ordering::Release);
+            STEERING.store(0, Ordering::Release);
+            return;
+        }
+    };
+    if source == nav::PAD {
+        let bits = PAD_BUTTONS
+            .iter()
+            .filter(|&&(_, p)| p == press && down)
+            .fold(0, |all, (bit, _)| all | bit);
+        PAD_PRESSED.store(bits, Ordering::Release);
+    } else if let Some(&(vk, _)) = KEYS.iter().find(|&&(_, p)| p == press) {
+        let input = session.input_v25;
+        (input.inject_key)(input.ctx, vk, down);
+    }
+}
+
+/// Adds PengTube's presses to a connected pad.
+extern "C" fn on_gamepad(_slot: u32, connected: bool, pad: &mut Pad) -> u32 {
+    if connected {
+        pad.buttons |= PAD_PRESSED.load(Ordering::Acquire);
+    }
+    0
+}
+
 extern "C" fn on_pad(buttons: u32, _left: f32, _right: f32) -> u32 {
+    let buttons = if STEERING.load(Ordering::Acquire) != 0 {
+        buttons & !PAD_SIDEWAYS
+    } else {
+        buttons
+    };
     let down = PAD_BUTTONS
         .iter()
         .filter(|(bit, _)| buttons & bit != 0)

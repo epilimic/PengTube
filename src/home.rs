@@ -186,13 +186,18 @@ pub fn ringed(art: &Art) -> Art {
     }
 }
 
-/// Pixels to lay over the title's ring around its icon at `spot`, from a read that shows it:
-/// the picture just inside and just outside the ring, blended across it. `(rect, rgba)`.
+/// Pixels to lay over the title's ring around its icon at `spot`, from a read that shows it.
+/// `(rect, rgba)`. Each of many rays out from the icon finds where the ring starts and ends on it,
+/// and the cover runs across that span from the picture just inside the ring to the picture just
+/// outside it, so a ring a little off the grid is covered all the same.
 pub fn cover(read: &[u8], spot: (u8, u8)) -> ((u32, u32, u32, u32), Vec<u8>) {
+    const RAYS: usize = 720;
     let c = centre(spot);
-    let (from, to) = (RING_GAP - 1.5, RING_GAP + RING_WIDTH + 2.0);
-    let (inner, outer) = (RING_GAP - 2.0, RING_GAP + RING_WIDTH + 4.0);
-    let reach = to.ceil() + 1.0;
+    let (from, to) = (RING_GAP - 3.0, RING_GAP + RING_WIDTH + 4.0);
+    let rays: Vec<_> = (0..RAYS)
+        .map(|k| ring_span(read, c, k as f32 / RAYS as f32, (from, to)))
+        .collect();
+    let reach = to + 3.0;
     let x0 = (c.0 - ICON_RADII.0 - reach).floor();
     let y0 = (c.1 - ICON_RADII.1 - reach).floor();
     let width = (2.0 * (ICON_RADII.0 + reach)).ceil() as u32;
@@ -201,25 +206,56 @@ pub fn cover(read: &[u8], spot: (u8, u8)) -> ((u32, u32, u32, u32), Vec<u8>) {
     let mut rgba = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height {
         for x in 0..width {
-            let (px, py) = (x0 + x as f32 + 0.5, y0 + y as f32 + 0.5);
-            let (dx, dy) = (px - c.0, py - c.1);
+            let (dx, dy) = (x0 + x as f32 + 0.5 - c.0, y0 + y as f32 + 0.5 - c.1);
             let off = beyond((dx, dy), (a, b));
-            let cover = (off - from + 0.5).min(to - off + 0.5).clamp(0.0, 1.0);
-            if cover == 0.0 {
+            let along = (dy / (b + off)).atan2(dx / (a + off)) / std::f32::consts::TAU;
+            let k = (along.rem_euclid(1.0) * RAYS as f32).round() as usize % RAYS;
+            let Some((start, end, inner, outer)) = rays[k] else {
                 rgba.extend_from_slice(&[0; 4]);
                 continue;
-            }
-            let along = dy.atan2(dx) / std::f32::consts::TAU;
-            let sample = |reach| {
-                let (sx, sy) = around(c, along, reach);
-                at(read, sx, sy).unwrap_or([0, 0, 0, 255])
             };
-            let (i, o) = (sample(inner), sample(outer));
-            let mean = |k: usize| ((u16::from(i[k]) + u16::from(o[k])) / 2) as u8;
-            rgba.extend_from_slice(&[mean(0), mean(1), mean(2), (cover * 255.0).round() as u8]);
+            let cover = ((off - start).min(end - off) + 1.0).clamp(0.0, 1.0);
+            let t = ((off - start) / (end - start).max(0.5)).clamp(0.0, 1.0);
+            let mix = |i: usize| {
+                (f32::from(inner[i]) * (1.0 - t) + f32::from(outer[i]) * t).round() as u8
+            };
+            rgba.extend_from_slice(&[mix(0), mix(1), mix(2), (cover * 255.0).round() as u8]);
         }
     }
     ((x0 as u32, y0 as u32, width, height), rgba)
+}
+
+/// Where the ring lies on the ray `along` a turn around the icon centred on `c`, searched over
+/// `band` pixels outside its edge: the span to cover, with a pixel to spare either side, and the
+/// picture just inside and just outside it. `None` where the ray finds no ring.
+fn ring_span(
+    read: &[u8],
+    c: (f32, f32),
+    along: f32,
+    (from, to): (f32, f32),
+) -> Option<(f32, f32, [u8; 4], [u8; 4])> {
+    let sample = |reach| {
+        let (x, y) = around(c, along, reach);
+        at(read, x, y)
+    };
+    let light = |p: [u8; 4]| u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2]);
+    let base = light(sample(from)?).max(light(sample(to)?));
+    let steps = ((to - from) * 2.0) as usize;
+    let bright = (0..=steps)
+        .map(|i| from + i as f32 * 0.5)
+        .filter(|&r| sample(r).is_some_and(|p| light(p) > base + 90));
+    let (mut first, mut last) = (None, None);
+    for r in bright {
+        first.get_or_insert(r);
+        last = Some(r);
+    }
+    let (first, last) = (first?, last?);
+    Some((
+        first - 1.0,
+        last + 1.0,
+        sample(first - 2.0)?,
+        sample(last + 2.0)?,
+    ))
 }
 
 #[cfg(test)]
@@ -262,17 +298,21 @@ mod tests {
         grid_off(ring, (0.0, 0.0))
     }
 
-    /// As [`grid`], with the ring `shift` pixels off its icon's centre.
+    /// As [`grid`], with the selected icon and its ring `shift` pixels off the grid.
     fn grid_off(ring: Option<(u8, u8)>, shift: (f32, f32)) -> impl Fn(f32, f32) -> [u8; 3] {
         move |x, y| {
             let spots = (0..ROWS).flat_map(|r| (0..COLUMNS).map(move |c| (r, c)));
             for spot in spots {
-                let off = outside(spot, x, y);
+                let (sx, sy) = if ring == Some(spot) {
+                    shift
+                } else {
+                    (0.0, 0.0)
+                };
+                let off = outside(spot, x - sx, y - sy);
                 if off < 0.0 {
                     return HOME_COLOUR;
                 }
-                let off_ring = outside(spot, x - shift.0, y - shift.1);
-                if ring == Some(spot) && (RING_GAP..RING_GAP + RING_WIDTH).contains(&off_ring) {
+                if ring == Some(spot) && (RING_GAP..RING_GAP + RING_WIDTH).contains(&off) {
                     return RING;
                 }
             }
@@ -349,26 +389,37 @@ mod tests {
             assert_eq!(
                 selected(&read),
                 Some((2, 0)),
-                "a ring {shift:?} off the grid"
+                "an icon and ring {shift:?} off the grid"
             );
         }
     }
 
     #[test]
-    fn the_cover_hides_the_title_s_ring_and_leaves_the_rest() {
+    fn the_cover_hides_every_pixel_of_the_title_s_ring_and_leaves_the_rest() {
         let spot = (1, 2);
-        let read = region(&grid(Some(spot)));
-        let ((x0, y0, width, _), rgba) = cover(&read, spot);
-        let c = centre(spot);
-        let px = |x: f32, y: f32| {
-            let i = (((y as u32 - y0) * width + (x as u32 - x0)) * 4) as usize;
-            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
-        };
         let [r, g, b] = BACKGROUND;
-        let on_ring = (c.0, c.1 - ICON_RADII.1 - RING_GAP - RING_WIDTH / 2.0);
-        assert_eq!(px(on_ring.0, on_ring.1), [r, g, b, 255], "on the ring");
-        assert_eq!(px(c.0, c.1)[3], 0, "the icon is left alone");
-        assert_eq!(px(x0 as f32, y0 as f32)[3], 0, "the corner is left alone");
+        let shifts = [(0.0, 0.0), (2.0, 0.0), (-2.0, 1.0), (0.0, -2.0)];
+        for shift in shifts {
+            let picture = grid_off(Some(spot), shift);
+            let read = region(&picture);
+            let ((x0, y0, width, height), rgba) = cover(&read, spot);
+            let mut ring = 0;
+            for y in 0..height {
+                for x in 0..width {
+                    let (sx, sy) = (x0 as f32 + x as f32 + 0.5, y0 as f32 + y as f32 + 0.5);
+                    let i = ((y * width + x) * 4) as usize;
+                    let laid = [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]];
+                    let under = picture(sx, sy);
+                    if under == RING {
+                        ring += 1;
+                        assert_eq!(laid, [r, g, b, 255], "{shift:?}: on the ring at {sx}, {sy}");
+                    } else if under == HOME_COLOUR {
+                        assert_eq!(laid[3], 0, "{shift:?}: on the icon at {sx}, {sy}");
+                    }
+                }
+            }
+            assert!(ring > 400, "{shift:?}: the ring was drawn");
+        }
     }
 
     #[test]

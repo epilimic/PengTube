@@ -33,7 +33,8 @@ pub struct Nav {
 pub enum Moved {
     No,
     In,
-    Out,
+    /// Away from PengTube's icon by this press, or 0 when the home screen went.
+    Out(u8),
     Accepted,
 }
 
@@ -60,7 +61,7 @@ impl Nav {
         let mut moved = Moved::No;
         if !home && self.ours {
             self.ours = false;
-            moved = Moved::Out;
+            moved = Moved::Out(0);
         }
         let s = &mut self.sources[source];
         let pressed = down & !s.held;
@@ -73,7 +74,7 @@ impl Nav {
                 s.hidden |= press;
                 if press & (UP | LEFT) != 0 {
                     self.ours = false;
-                    moved = Moved::Out;
+                    moved = Moved::Out(press);
                 } else if press == ACCEPT {
                     moved = Moved::Accepted;
                 }
@@ -171,7 +172,7 @@ mod tests {
                 true,
                 UP,
                 Some((2, 1)),
-                (UP, Moved::Out),
+                (UP, Moved::Out(UP)),
                 false,
             ),
             (
@@ -179,7 +180,7 @@ mod tests {
                 true,
                 LEFT,
                 Some(LAST),
-                (LEFT, Moved::Out),
+                (LEFT, Moved::Out(LEFT)),
                 false,
             ),
             (
@@ -220,7 +221,10 @@ mod tests {
             ours: true,
             ..Nav::new()
         };
-        assert_eq!(nav.poll(PAD, UP, Some(LAST), LAST, true), (UP, Moved::Out));
+        assert_eq!(
+            nav.poll(PAD, UP, Some(LAST), LAST, true),
+            (UP, Moved::Out(UP))
+        );
         assert_eq!(
             nav.poll(PAD, UP | LEFT, Some(LAST), LAST, true),
             (UP, Moved::No),
@@ -237,7 +241,7 @@ mod tests {
         };
         assert_eq!(
             nav.poll(PAD, DOWN, Some(LAST), LAST, false),
-            (0, Moved::Out),
+            (0, Moved::Out(0)),
             "off the home screen presses are the title's"
         );
         assert!(!nav.ours);
