@@ -472,9 +472,13 @@ extern "C" fn on_tick(_frame: u32, _elapsed: f64, _player: bool) {
     }
 }
 
-/// Adds PengTube's presses to a connected pad.
+/// Adds PengTube's presses to a connected pad. While PengTube moves the title's selection the
+/// player's own left and right are taken out, or a press made in the meantime would move it on.
 extern "C" fn on_gamepad(_slot: u32, connected: bool, pad: &mut Pad) -> u32 {
     if connected {
+        if STEERING.load(Ordering::Acquire) != 0 {
+            pad.buttons &= !PAD_SIDEWAYS;
+        }
         pad.buttons |= PAD_PRESSED.load(Ordering::Acquire);
     }
     0
@@ -546,5 +550,38 @@ extern "C" fn captures(vk: u8) -> bool {
 extern "C" fn shutdown() {
     if let Some(Shared(session)) = SESSION.get() {
         session.host.log("PengTube: stopped");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn while_steering_the_pad_s_sideways_are_pengtube_s_alone() {
+        let (a, left, right) = (0x4, 0x100, 0x200);
+        let cases = [
+            (
+                "the player's right is taken out",
+                true,
+                left,
+                right | a,
+                left | a,
+            ),
+            ("the player's left gives way to ours", true, 0, left, 0),
+            ("not steering, the player's own", false, 0, right, right),
+        ];
+        for (name, steering, ours, theirs, want) in cases {
+            STEERING.store(u8::from(steering), Ordering::Release);
+            PAD_PRESSED.store(ours, Ordering::Release);
+            let mut pad = Pad {
+                buttons: theirs,
+                ..Pad::default()
+            };
+            on_gamepad(0, true, &mut pad);
+            assert_eq!(pad.buttons, want, "{name}");
+        }
+        STEERING.store(0, Ordering::Release);
+        PAD_PRESSED.store(0, Ordering::Release);
     }
 }
