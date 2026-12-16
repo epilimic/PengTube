@@ -17,7 +17,7 @@ Open the phone, pick the PengTube icon after the last app, and press A or Enter.
 - **Autoplay**: when a video ends, the next one starts. Switch it off at the top.
 - **Full screen**: turn the video sideways to fill the whole phone.
 - **Play in BG**: switch it on at the top, then put the phone away and keep listening.
-- **Now playing**: the video's title shows under the search box, and scrolls when it is long.
+- **Now playing**: the video's title scrolls under the search box.
 - PengTube opens just as you left it.
 
 ## Controls
