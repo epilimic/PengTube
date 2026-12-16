@@ -89,23 +89,40 @@ pub fn is_home(read: &[u8]) -> bool {
     hits as u32 >= NEEDED
 }
 
+/// How many of [`RING_SAMPLES`] rays out from each of the title's icons cross white where its ring
+/// would be, row by row. Each ray looks over a band a few pixels either side of the ring, so an icon
+/// or a ring a little off the grid is still seen.
+pub fn ring_hits(read: &[u8]) -> [[u8; COLUMNS as usize]; ROWS as usize] {
+    let (from, to) = (RING_GAP - 2.5, RING_GAP + RING_WIDTH + 3.0);
+    let mut hits = [[0; COLUMNS as usize]; ROWS as usize];
+    for (row, line) in hits.iter_mut().enumerate() {
+        for (column, count) in line.iter_mut().enumerate() {
+            let c = centre((row as u8, column as u8));
+            *count = (0..RING_SAMPLES)
+                .filter(|&k| {
+                    let along = k as f32 / RING_SAMPLES as f32;
+                    let steps = ((to - from) * 2.0) as usize;
+                    (0..=steps).any(|step| {
+                        let (x, y) = around(c, along, from + step as f32 * 0.5);
+                        at(read, x, y).is_some_and(|p| p[..3].iter().all(|&v| v >= 200))
+                    })
+                })
+                .count() as u8;
+        }
+    }
+    hits
+}
+
+const RING_SAMPLES: usize = 12;
+
 /// The title's icon with the white ring around it, as `(row, column)`, if a read shows one.
 pub fn selected(read: &[u8]) -> Option<(u8, u8)> {
-    const SAMPLES: usize = 12;
-    let ring = RING_GAP + RING_WIDTH / 2.0;
-    let white = |c: (f32, f32)| {
-        (0..SAMPLES)
-            .filter(|&k| {
-                let (x, y) = around(c, k as f32 / SAMPLES as f32, ring);
-                at(read, x, y).is_some_and(|p| p[..3].iter().all(|&v| v >= 200))
-            })
-            .count()
-    };
+    let hits = ring_hits(read);
     (0..ROWS)
         .flat_map(|row| (0..COLUMNS).map(move |column| (row, column)))
-        .map(|spot| (white(centre(spot)), spot))
-        .filter(|&(hits, _)| hits >= SAMPLES * 2 / 3)
-        .max_by_key(|&(hits, _)| hits)
+        .map(|(row, column)| (hits[row as usize][column as usize], (row, column)))
+        .filter(|&(count, _)| usize::from(count) >= RING_SAMPLES * 2 / 3)
+        .max_by_key(|&(count, _)| count)
         .map(|(_, spot)| spot)
 }
 
@@ -242,6 +259,11 @@ mod tests {
 
     /// The home screen's grid on the background, with the title's ring around `ring`.
     fn grid(ring: Option<(u8, u8)>) -> impl Fn(f32, f32) -> [u8; 3] {
+        grid_off(ring, (0.0, 0.0))
+    }
+
+    /// As [`grid`], with the ring `shift` pixels off its icon's centre.
+    fn grid_off(ring: Option<(u8, u8)>, shift: (f32, f32)) -> impl Fn(f32, f32) -> [u8; 3] {
         move |x, y| {
             let spots = (0..ROWS).flat_map(|r| (0..COLUMNS).map(move |c| (r, c)));
             for spot in spots {
@@ -249,7 +271,8 @@ mod tests {
                 if off < 0.0 {
                     return HOME_COLOUR;
                 }
-                if ring == Some(spot) && (RING_GAP..RING_GAP + RING_WIDTH).contains(&off) {
+                let off_ring = outside(spot, x - shift.0, y - shift.1);
+                if ring == Some(spot) && (RING_GAP..RING_GAP + RING_WIDTH).contains(&off_ring) {
                     return RING;
                 }
             }
@@ -313,6 +336,21 @@ mod tests {
             let read = region(&grid(ring));
             assert!(is_home(&read), "{name}: the home screen");
             assert_eq!(selected(&read), ring, "{name}");
+        }
+        let shifts = [
+            (2.0, 0.0),
+            (-2.0, 0.0),
+            (0.0, 2.0),
+            (0.0, -2.0),
+            (1.5, -1.5),
+        ];
+        for shift in shifts {
+            let read = region(&grid_off(Some((2, 0)), shift));
+            assert_eq!(
+                selected(&read),
+                Some((2, 0)),
+                "a ring {shift:?} off the grid"
+            );
         }
     }
 

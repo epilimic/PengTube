@@ -211,11 +211,28 @@ unsafe extern "C" fn on_read(_user: usize, _screen: u64, rgba: *const u8, len: u
     } else if !phone.painted {
         // While PengTube's icon is selected the title's ring stays where it was; keep the read
         // the cover was made from.
-        phone.title = home::selected(read);
+        let title = home::selected(read);
+        if title != phone.title {
+            note_selection(session, title, read);
+        }
+        phone.title = title;
         phone.read.clear();
         phone.read.extend_from_slice(read);
     }
     show(session, &mut phone);
+}
+
+/// Logs where the title's selection is seen each time that changes, 200 lines at most, with how
+/// many rays around each icon cross its ring: what finding it rests on, while that is being tuned.
+fn note_selection(session: &Session, title: Option<(u8, u8)>, read: &[u8]) {
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    if LINES.fetch_add(1, Ordering::Relaxed) >= 200 {
+        return;
+    }
+    let hits = home::ring_hits(read);
+    session.host.log(&format!(
+        "PengTube: the title's selection is {title:?}; ring hits by row {hits:?}"
+    ));
 }
 
 /// One poll of `source`: the presses to hide from the title.
