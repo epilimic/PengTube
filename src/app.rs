@@ -1,0 +1,340 @@
+//! PengTube's screen while it is open, kept between openings: the search, the feed, the highlight
+//! and the video stay as they were. The search and the switch are saved beside the mod, so the
+//! random penguin search is only for the very first opening.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use pengvin_mod::session::Session;
+
+use crate::art::{self, Art};
+use crate::ui::{self, Action, App};
+use crate::{feed, home, player};
+
+static APP: Mutex<Option<App>> = Mutex::new(None);
+/// Where the search and the switch are saved.
+static SAVED: OnceLock<PathBuf> = OnceLock::new();
+/// The screen's backdrop, and the player's name pill sized for the top.
+static BACKDROP: OnceLock<Art> = OnceLock::new();
+static PILL: OnceLock<Option<Art>> = OnceLock::new();
+/// The watchers that paint the screen and the video.
+static SCREEN: AtomicU64 = AtomicU64::new(0);
+pub static VIDEO: AtomicU64 = AtomicU64::new(0);
+/// Whether the screen shows, and whether the search box takes typing.
+pub static SHOWN: AtomicBool = AtomicBool::new(false);
+pub static TYPING: AtomicBool = AtomicBool::new(false);
+/// Counts searches, so that results of one since replaced are dropped.
+static SEARCHES: AtomicU64 = AtomicU64::new(0);
+
+/// What PengTube keeps of the video between openings.
+pub struct Playing {
+    pub player: Option<player::Player>,
+    /// Paused because PengTube closed, to go on when it opens again.
+    pub paused_by_closing: bool,
+}
+
+pub static PLAYING: Mutex<Playing> = Mutex::new(Playing {
+    player: None,
+    paused_by_closing: false,
+});
+
+/// Sets the screen up at load: `saved` is where the search and the switch are kept.
+pub fn start(saved: PathBuf, backdrop: Art, pill: Option<&Art>, screen: u64, video: u64) {
+    let text = std::fs::read_to_string(&saved).unwrap_or_default();
+    let query = setting(&text, "search").unwrap_or_else(|| random_penguins().to_string());
+    let background = setting(&text, "background").is_some_and(|v| v == "on");
+    let _ = SAVED.set(saved);
+    let _ = BACKDROP.set(backdrop);
+    let _ = PILL.set(pill.map(fit_pill));
+    SCREEN.store(screen, Ordering::Release);
+    VIDEO.store(video, Ordering::Release);
+    *lock() = Some(App::new(query, background));
+}
+
+fn lock() -> std::sync::MutexGuard<'static, Option<App>> {
+    APP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The player's name pill, made to fit the top of the screen.
+fn fit_pill(pill: &Art) -> Art {
+    let (room_width, room_height) = (492.0, 52.0);
+    let scale = (room_width / pill.width as f32)
+        .min(room_height / pill.height as f32)
+        .min(1.0);
+    let width = ((pill.width as f32 * scale).round() as u32).max(1);
+    let height = ((pill.height as f32 * scale).round() as u32).max(1);
+    art::resize(pill, width, height)
+}
+
+fn random_penguins() -> &'static str {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos() as usize);
+    ui::PENGUINS[(nanos ^ std::process::id() as usize) % ui::PENGUINS.len()]
+}
+
+/// A `name = value` line's value from the saved settings.
+fn setting(text: &str, name: &str) -> Option<String> {
+    text.lines()
+        .filter_map(|line| line.split_once('='))
+        .find(|(key, _)| key.trim() == name)
+        .map(|(_, value)| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn save(app: &App) {
+    let Some(path) = SAVED.get() else {
+        return;
+    };
+    let switch = if app.background { "on" } else { "off" };
+    let text = format!("search = {}\nbackground = {switch}\n", app.query);
+    let _ = std::fs::write(path, text);
+}
+
+/// Paints the screen as it is now, if it shows.
+fn redraw(session: &Session, app: &App) {
+    if !SHOWN.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(backdrop) = BACKDROP.get() else {
+        return;
+    };
+    let pill = PILL.get().and_then(Option::as_ref);
+    let canvas = app.draw(backdrop, pill);
+    let (width, height) = ui::SCREEN;
+    session.screens.paint_when(
+        SCREEN.load(Ordering::Acquire),
+        0,
+        (0, 0, width, height),
+        &canvas.rgba,
+        0,
+        &home::points(),
+        home::NEEDED,
+    );
+}
+
+/// PengTube opened: its screen shows as it was left, the first time with a search under way, and
+/// a video paused by closing goes on.
+pub fn opened(session: &Session) {
+    SHOWN.store(true, Ordering::Release);
+    {
+        let mut playing = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
+        let resume = std::mem::take(&mut playing.paused_by_closing);
+        if let Some(player) = &playing.player {
+            player.shown.store(true, Ordering::Release);
+            if resume {
+                player.paused.store(false, Ordering::Release);
+            }
+        }
+    }
+    let mut guard = lock();
+    let Some(app) = guard.as_mut() else {
+        return;
+    };
+    let first = app.entries.is_empty() && app.note.is_none();
+    if first {
+        search(app, app.query.clone());
+    }
+    redraw(session, app);
+}
+
+/// PengTube closed: its screen and the video go, and the video pauses unless it plays on.
+pub fn closed(session: &Session) {
+    SHOWN.store(false, Ordering::Release);
+    TYPING.store(false, Ordering::Release);
+    let background = {
+        let mut guard = lock();
+        let Some(app) = guard.as_mut() else {
+            return;
+        };
+        app.typing = None;
+        app.background
+    };
+    {
+        let mut playing = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(player) = &playing.player {
+            player.shown.store(false, Ordering::Release);
+            if !background && !player.paused.load(Ordering::Acquire) {
+                player.paused.store(true, Ordering::Release);
+                playing.paused_by_closing = true;
+            }
+        }
+    }
+    let (x, y) = ui::VIDEO_AT;
+    let (width, height) = ui::VIDEO;
+    let video = VIDEO.load(Ordering::Acquire);
+    session.screens.paint(video, 0, (x, y, width, height), &[]);
+    session
+        .screens
+        .paint(SCREEN.load(Ordering::Acquire), 0, (0, 0, 1, 1), &[]);
+}
+
+/// Presses of the arrows, accept and back while PengTube is open, as `nav` bits. Whether
+/// PengTube closed.
+pub fn pressed(session: &Session, presses: u8) -> bool {
+    let mut guard = lock();
+    let Some(app) = guard.as_mut() else {
+        return false;
+    };
+    let mut close = false;
+    for bit in 0..8 {
+        let press = presses & (1 << bit);
+        if press != 0 {
+            close |= act(app, |app| app.press(press));
+        }
+    }
+    redraw(session, app);
+    close
+}
+
+/// Keys pressed on the keyboard, with shift held or not: typed into the search box if it took
+/// typing before this poll (`typing`), otherwise space pauses. Keys PengTube takes from the title
+/// as arrows and accept come through [`pressed`] too, and are not handled again here unless
+/// typing.
+pub fn keys(session: &Session, keys: &[u8], shift: bool, typing: bool) {
+    let mut guard = lock();
+    let Some(app) = guard.as_mut() else {
+        return;
+    };
+    let mut changed = false;
+    for &vk in keys {
+        let typing = typing && app.typing.is_some();
+        if !typing && vk != ui::VK_SPACE {
+            continue;
+        }
+        act(app, |app| app.key(vk, shift));
+        changed = true;
+    }
+    if changed {
+        redraw(session, app);
+    }
+}
+
+/// Carries out what a press asked for. Whether PengTube closes.
+fn act(app: &mut App, press: impl FnOnce(&mut App) -> Action) -> bool {
+    let action = press(app);
+    TYPING.store(app.typing.is_some(), Ordering::Release);
+    match action {
+        Action::None | Action::Redraw => {}
+        Action::Search(query) => {
+            save(app);
+            search(app, query);
+        }
+        Action::Play(index) => {
+            let Some(entry) = app.entries.get(index) else {
+                return false;
+            };
+            let link = format!("https://www.youtube.com/watch?v={}", entry.id);
+            app.play(index);
+            let mut playing = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
+            // The old one stops before the new one starts.
+            playing.player = None;
+            playing.paused_by_closing = false;
+            playing.player = Some(player::Player::start(VIDEO.load(Ordering::Acquire), link));
+        }
+        Action::Pause => {
+            let playing = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(player) = &playing.player {
+                player.paused.store(app.paused, Ordering::Release);
+            }
+        }
+        Action::Background(_) => save(app),
+        Action::Close => return true,
+    }
+    false
+}
+
+/// Starts searching for `query`: the feed says so until the results come, then fills in their
+/// thumbnails as they come.
+fn search(app: &mut App, query: String) {
+    let this = SEARCHES.fetch_add(1, Ordering::AcqRel) + 1;
+    app.found(Vec::new());
+    app.note = Some("Searching…".to_string());
+    std::thread::spawn(move || {
+        let Some(session) = crate::session() else {
+            return;
+        };
+        let current = || SEARCHES.load(Ordering::Acquire) == this;
+        let found = feed::search(&query);
+        let ids: Vec<String> = {
+            let mut guard = lock();
+            let Some(app) = guard.as_mut() else {
+                return;
+            };
+            if !current() {
+                return;
+            }
+            match found {
+                Ok(entries) => app.found(entries),
+                Err(e) => {
+                    session.host.log(&format!("PengTube: cannot search: {e}"));
+                    app.found(Vec::new());
+                    app.note = Some("Cannot search right now".to_string());
+                }
+            }
+            redraw(session, app);
+            app.entries.iter().map(|e| e.id.clone()).collect()
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let shown = feed::thumbnails(&ids, |index, thumb| {
+            let mut guard = lock();
+            let Some(app) = guard.as_mut() else {
+                return;
+            };
+            if !current() {
+                return;
+            }
+            if let Some(entry) = app.entries.get_mut(index) {
+                entry.thumb = thumb;
+            }
+            redraw(session, app);
+        });
+        if let Err(e) = shown {
+            session.host.log(&format!("PengTube: no thumbnails: {e}"));
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_settings_are_read_back() {
+        let text = "search = penguin slide\nbackground = on\n";
+        let cases = [
+            ("search", Some("penguin slide")),
+            ("background", Some("on")),
+            ("missing", None),
+        ];
+        for (name, want) in cases {
+            assert_eq!(setting(text, name).as_deref(), want, "{name}");
+        }
+        assert_eq!(
+            setting("search =\n", "search"),
+            None,
+            "an empty search is none"
+        );
+    }
+
+    #[test]
+    fn the_pill_shrinks_to_fit_the_top_and_keeps_its_shape() {
+        let cases = [
+            ("wide", (300, 40), (300, 40)),
+            ("tall", (200, 104), (100, 52)),
+            ("too wide", (984, 52), (492, 26)),
+        ];
+        for (name, (width, height), want) in cases {
+            let pill = draw_blank(width, height);
+            let fitted = fit_pill(&pill);
+            assert_eq!((fitted.width, fitted.height), want, "{name}");
+        }
+    }
+
+    fn draw_blank(width: u32, height: u32) -> Art {
+        crate::draw::canvas(width, height, [200, 0, 0, 255])
+    }
+}

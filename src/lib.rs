@@ -5,12 +5,16 @@
 //! the icon the last stop of the title's icon carousel. Opening it and the player come in later
 //! steps.
 
+mod app;
 mod art;
+mod draw;
+mod feed;
 mod home;
 mod launch;
 mod nav;
 mod player;
 mod steer;
+mod ui;
 
 use std::ffi::{CStr, c_char};
 use std::path::PathBuf;
@@ -29,16 +33,6 @@ static WATCHER: AtomicU64 = AtomicU64::new(0);
 static COVER: AtomicU64 = AtomicU64::new(0);
 /// The watcher that shows the player's name pill while PengTube's icon is selected.
 static PILL: AtomicU64 = AtomicU64::new(0);
-/// The watchers that paint PengTube's screen while it is open, and the video on it.
-static APP: AtomicU64 = AtomicU64::new(0);
-static VIDEO: AtomicU64 = AtomicU64::new(0);
-
-/// PengTube's screen, and what it plays: from `<mod>.ini`'s `play` line, or a search.
-static APP_ART: OnceLock<art::Art> = OnceLock::new();
-static PLAY: OnceLock<String> = OnceLock::new();
-const PLAY_DEFAULT: &str = "relaxing piano music";
-
-/// PengTube's icon, plain and with the selection ring.
 /// PengTube's icon, plain and with the selection ring, and the player's name pill if there is one.
 static ART: OnceLock<(art::Art, art::Art, Option<art::Art>)> = OnceLock::new();
 
@@ -54,8 +48,8 @@ struct Phone {
     covered: Option<(u8, u8)>,
     /// Presses PengTube is making for the player to move the title's selection.
     steer: Option<steer::Steer>,
-    /// The video playing while PengTube is open.
-    player: Option<player::Player>,
+    /// Whether PengTube's screen shows.
+    open: bool,
     /// When the phone's screen was last read: it stops being drawn when the phone is put away.
     seen: Option<std::time::Instant>,
 }
@@ -81,7 +75,7 @@ static PHONE: Mutex<Phone> = Mutex::new(Phone {
     painted: false,
     covered: None,
     steer: None,
-    player: None,
+    open: false,
     seen: None,
 });
 
@@ -156,13 +150,6 @@ pub unsafe extern "C" fn pengvin_mod_v2(
             rgba: [15, 15, 15, 255].repeat((width * height) as usize),
         }
     });
-    let _ = APP_ART.set(app_art);
-    let play = ini
-        .as_ref()
-        .and_then(|ini| std::fs::read_to_string(ini).ok())
-        .and_then(|text| player::wanted(&text))
-        .unwrap_or_else(|| PLAY_DEFAULT.to_string());
-    let _ = PLAY.set(play);
     let (width, height) = home::SCREEN;
     let (read_x, read_y, read_width, read_height) = home::READ;
     let watcher = |read: bool| ScreenWatcher {
@@ -192,8 +179,14 @@ pub unsafe extern "C" fn pengvin_mod_v2(
     WATCHER.store(icon, Ordering::Release);
     COVER.store(cover, Ordering::Release);
     PILL.store(pill, Ordering::Release);
-    APP.store(app, Ordering::Release);
-    VIDEO.store(video, Ordering::Release);
+    let saved = ini.as_ref().map_or_else(
+        || std::env::temp_dir().join("pengtube-state.txt"),
+        |ini| {
+            let stem = ini.file_stem().unwrap_or_default().to_string_lossy();
+            ini.with_file_name(format!("{stem}-state.txt"))
+        },
+    );
+    app::start(saved, app_art, pill_art.as_ref(), app, video);
     let ringed = art::over(&icon_art, &ring_art);
     let _ = ART.set((icon_art, ringed, pill_art));
     if !paint_icon(session, false) {
@@ -311,50 +304,21 @@ fn show(session: &Session, phone: &mut Phone) {
     }
 }
 
-/// Opens or closes PengTube's screen to match the selection: its screen and the video while it is
-/// open on the home screen, neither otherwise.
+/// Opens or closes PengTube's screen to match the selection: it shows while PengTube is open on
+/// the home screen.
 fn open_or_close(session: &Session, phone: &mut Phone) {
     let open = phone.nav.open && phone.home;
-    if open == phone.player.is_some() {
+    if open == phone.open {
         return;
     }
-    let (app, video) = (APP.load(Ordering::Acquire), VIDEO.load(Ordering::Acquire));
-    if !open {
-        phone.player = None;
-        let (x, y) = player::VIDEO_AT;
-        session
-            .screens
-            .paint(video, 0, (x, y, player::VIDEO.0, player::VIDEO.1), &[]);
-        session.screens.paint(app, 0, (0, 0, 1, 1), &[]);
+    phone.open = open;
+    if open {
+        session.host.log("PengTube: opened");
+        app::opened(session);
+    } else {
         session.host.log("PengTube: closed");
-        return;
+        app::closed(session);
     }
-    if let Some(art) = APP_ART.get() {
-        let (width, height) = home::SCREEN;
-        let fits = art.width.min(width);
-        let rows = art.height.min(height);
-        // A picture larger than the screen is cut to it.
-        let mut rgba = Vec::with_capacity((fits * rows * 4) as usize);
-        for y in 0..rows {
-            let start = (y * art.width * 4) as usize;
-            rgba.extend_from_slice(&art.rgba[start..start + (fits * 4) as usize]);
-        }
-        session.screens.paint_when(
-            app,
-            0,
-            (0, 0, fits, rows),
-            &rgba,
-            ScreenPaint::BLEND,
-            &home::points(),
-            home::NEEDED,
-        );
-    }
-    session.host.log("PengTube: opened");
-    let play = PLAY
-        .get()
-        .cloned()
-        .unwrap_or_else(|| PLAY_DEFAULT.to_string());
-    phone.player = Some(player::Player::start(video, play));
 }
 
 /// A read of the phone's screen: whether it shows the home screen, and where the title's
@@ -409,7 +373,13 @@ fn poll(source: usize, down: u8) -> u8 {
     let (title, home) = (phone.title, phone.home);
     let (hidden, moved) = phone.nav.poll(source, down, title, LAST, home);
     match moved {
-        nav::Moved::Opened | nav::Moved::Closed => open_or_close(session, &mut phone),
+        nav::Moved::Opened => open_or_close(session, &mut phone),
+        nav::Moved::Pressed(presses) => {
+            if app::pressed(session, presses) {
+                phone.nav.open = false;
+                open_or_close(session, &mut phone);
+            }
+        }
         // Up from PengTube's icon lands on the last row's first icon, so the title's selection
         // goes there behind the cover as soon as PengTube's icon is selected.
         nav::Moved::In => steer_to(&mut phone, source, 0),
@@ -538,10 +508,36 @@ unsafe extern "C" fn on_keys(held: *const u8, len: usize) {
         .iter()
         .filter(|(vk, _)| held.contains(vk))
         .fold(0, |all, (_, press)| all | press);
+    // Typing goes on from before this poll: enter that starts it does not also end it.
+    let typing = app::TYPING.load(Ordering::Acquire);
     KEYS_HIDDEN.store(poll(nav::KEYBOARD, down), Ordering::Release);
+    static HELD: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    let mut before = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    let pressed: Vec<u8> = held
+        .iter()
+        .copied()
+        .filter(|vk| !before.contains(vk))
+        .collect();
+    before.clear();
+    before.extend_from_slice(held);
+    drop(before);
+    if pressed.is_empty() || !app::SHOWN.load(Ordering::Acquire) {
+        return;
+    }
+    let shift = held.iter().any(|vk| matches!(vk, 0x10 | 0xa0 | 0xa1));
+    let Some(Shared(session)) = SESSION.get() else {
+        return;
+    };
+    app::keys(session, &pressed, shift, typing);
 }
 
 extern "C" fn captures(vk: u8) -> bool {
+    // While the search box takes typing every key is PengTube's, and space while it is open.
+    if app::TYPING.load(Ordering::Acquire)
+        || (vk == ui::VK_SPACE && app::SHOWN.load(Ordering::Acquire))
+    {
+        return true;
+    }
     let hidden = KEYS_HIDDEN.load(Ordering::Acquire);
     KEYS.iter()
         .any(|&(key, press)| key == vk && hidden & press != 0)

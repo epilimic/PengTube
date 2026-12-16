@@ -2,7 +2,7 @@
 
 A YouTube app for the title's in-game phone, as a [PengVIn](https://github.com/lobomfz/PengVIn) mod.
 
-**Status:** early. PengTube's icon shows on the phone's home screen; selecting it and pressing A (or Enter) opens it and plays a video, and B (or Backspace) closes it.
+**Status:** early. PengTube's icon shows on the phone's home screen; selecting it and pressing A (or Enter) opens it.
 
 ## Build
 
@@ -16,15 +16,20 @@ The mod is `target/release/libpengtube.so`. Copy it into your PengVIn Mods folde
 
 [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) and `ffmpeg`, from your distribution's packages.
 
-## What it plays
+## Using it
 
-`libpengtube.ini` beside the mod picks the video, by a link or words to search for:
+PengTube opens on a search box, a switch, and a feed of what the search found. The first time, it
+searches for penguins.
 
-```ini
-play = https://www.youtube.com/watch?v=...
-```
+- **Up and down** move the highlight; **Enter** (or A) chooses what it is on.
+- On the search box, **Enter** lets you type a new search; **Enter** searches, **Esc** keeps the old
+  one. Typing is keyboard only for now.
+- On a video, **Enter** plays it at the top of the screen. **Space** pauses it.
+- **Keep playing when closed** lets the sound play on while PengTube is closed. Otherwise the video
+  pauses and goes on when you open PengTube again.
+- **Backspace** or **Esc** (or B) closes PengTube. It opens again as you left it.
 
-Without one, PengTube searches for relaxing piano music.
+The search and the switch are kept in `libpengtube-state.txt` beside the mod.
 
 ## Your own icon, ring and name pill
 
@@ -39,10 +44,11 @@ its own size, centred on the icon, under it; 91×101 holds a ring like the title
 
 `libpengtube-pill.png` is shown while the icon is selected, at its own size and centred where the
 title shows the selected app's name (x 256, y 885). It goes over the title's pill for the first
-icon of the last row, so it should be at least as big as that one and not see-through.
+icon of the last row, so it should be at least as big as that one and not see-through. It also
+heads PengTube's screen, shrunk to fit 492×52 if it is bigger.
 
-`libpengtube-app.png` is PengTube's screen while it is open: 512×1024, the phone's screen. The
-video plays over it at x 0, y 100, 512×326.
+`libpengtube-app.png` is the backdrop of PengTube's screen: 512×1024, the phone's screen. The
+video plays at x 0, y 172, 512×326.
 
 ## Later
 
@@ -54,6 +60,9 @@ video plays over it at x 0, y 100, 512×326.
 The idea of a YouTube app on the phone comes from
 [scorpion-youtube-phone](https://github.com/therealencryptedstudios/scorpion-youtube-phone) by
 therealencryptedstudios, written for another runner. PengTube is written from scratch for PengVIn.
+
+The text is drawn in DejaVu Sans, under the Bitstream Vera licence in
+[fonts/LICENSE](fonts/LICENSE).
 
 ## Licence
 

@@ -1,0 +1,699 @@
+//! PengTube's screen while it is open: its name pill at the top, a search box, a switch for
+//! playing on once PengTube is closed, the video playing, and a feed of what the search found.
+//! The arrows move the highlight, accept chooses, and the keyboard types into the search box.
+
+use crate::art::Art;
+use crate::draw::{self, Rect};
+use crate::nav;
+
+/// The phone's screen.
+pub const SCREEN: (u32, u32) = (512, 1024);
+/// The name pill's room at the top.
+const HEADER: Rect = Rect {
+    x: 10.0,
+    y: 8.0,
+    width: 492.0,
+    height: 52.0,
+};
+const SEARCH: Rect = Rect {
+    x: 16.0,
+    y: 70.0,
+    width: 480.0,
+    height: 52.0,
+};
+const SWITCH: Rect = Rect {
+    x: 16.0,
+    y: 130.0,
+    width: 480.0,
+    height: 34.0,
+};
+/// The video, under the switch, 16:9 as the phone shows it.
+pub const VIDEO: (u32, u32) = (512, 326);
+pub const VIDEO_AT: (u32, u32) = (0, 172);
+/// The feed starts under the switch, or under the video while one plays.
+const FEED_TOP: f32 = 172.0;
+const ROW: f32 = 124.0;
+/// A thumbnail's size on the screen: 16:9 as the phone shows it.
+pub const THUMB: (u32, u32) = (176, 112);
+/// The longest search.
+const LONGEST: usize = 80;
+
+const WHITE: [u8; 4] = [249, 249, 249, 255];
+const GREY: [u8; 4] = [170, 170, 170, 255];
+const RED: [u8; 4] = [230, 33, 23, 255];
+const FIELD: [u8; 4] = [40, 40, 40, 255];
+
+/// A video the search found.
+pub struct Entry {
+    pub id: String,
+    pub title: String,
+    pub channel: String,
+    pub length: String,
+    pub thumb: Option<Art>,
+}
+
+/// What the screen asks of PengTube after a press.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Action {
+    None,
+    /// Something on the screen changed.
+    Redraw,
+    Search(String),
+    /// Play the feed's entry at this index.
+    Play(usize),
+    Close,
+    Pause,
+    /// Whether to play on once PengTube is closed, switched.
+    Background(bool),
+}
+
+/// Where the highlight can be: the search box, the switch, or a row of the feed.
+const SEARCH_SPOT: usize = 0;
+const SWITCH_SPOT: usize = 1;
+const FIRST_ROW: usize = 2;
+
+pub struct App {
+    pub query: String,
+    /// The search being typed, while it is.
+    pub typing: Option<String>,
+    pub spot: usize,
+    /// The first row of the feed shown.
+    top: usize,
+    pub entries: Vec<Entry>,
+    /// Shown in the feed's place: that a search is under way, or found nothing.
+    pub note: Option<String>,
+    /// The id of the video playing, or paused.
+    pub playing: Option<String>,
+    pub paused: bool,
+    pub background: bool,
+}
+
+impl App {
+    pub fn new(query: String, background: bool) -> App {
+        App {
+            query,
+            typing: None,
+            spot: SEARCH_SPOT,
+            top: 0,
+            entries: Vec::new(),
+            note: None,
+            playing: None,
+            paused: false,
+            background,
+        }
+    }
+
+    /// Rows of the feed that fit on the screen.
+    fn rows_shown(&self) -> usize {
+        ((SCREEN.1 as f32 - self.feed_top()) / ROW).floor().max(1.0) as usize
+    }
+
+    fn feed_top(&self) -> f32 {
+        if self.playing.is_some() {
+            FEED_TOP + VIDEO.1 as f32 + 8.0
+        } else {
+            FEED_TOP
+        }
+    }
+
+    /// Moves the feed so the highlighted row shows.
+    fn follow(&mut self) {
+        if self.spot < FIRST_ROW {
+            self.top = 0;
+            return;
+        }
+        let row = self.spot - FIRST_ROW;
+        let shown = self.rows_shown();
+        if row < self.top {
+            self.top = row;
+        } else if row >= self.top + shown {
+            self.top = row + 1 - shown;
+        }
+    }
+
+    /// A new search's results: the highlight goes to the first.
+    pub fn found(&mut self, entries: Vec<Entry>) {
+        self.note = entries.is_empty().then(|| "Nothing found".to_string());
+        self.entries = entries;
+        self.top = 0;
+        self.spot = if self.entries.is_empty() {
+            SEARCH_SPOT
+        } else {
+            FIRST_ROW
+        };
+    }
+
+    /// The video at the feed's `index` plays.
+    pub fn play(&mut self, index: usize) {
+        self.playing = self.entries.get(index).map(|e| e.id.clone());
+        self.paused = false;
+        self.follow();
+    }
+
+    /// One press of the arrows, accept or back, as `nav` bits.
+    pub fn press(&mut self, press: u8) -> Action {
+        if self.typing.is_some() {
+            return Action::None;
+        }
+        let last = FIRST_ROW + self.entries.len();
+        match press {
+            nav::UP if self.spot > SEARCH_SPOT => self.spot -= 1,
+            nav::DOWN if self.spot + 1 < last => self.spot += 1,
+            nav::ACCEPT => {
+                return match self.spot {
+                    SEARCH_SPOT => {
+                        self.typing = Some(self.query.clone());
+                        Action::Redraw
+                    }
+                    SWITCH_SPOT => {
+                        self.background = !self.background;
+                        Action::Background(self.background)
+                    }
+                    row => Action::Play(row - FIRST_ROW),
+                };
+            }
+            nav::BACK => return Action::Close,
+            _ => return Action::None,
+        }
+        self.follow();
+        Action::Redraw
+    }
+
+    /// A key pressed on the keyboard while nothing is typed: space pauses.
+    pub fn key(&mut self, vk: u8, shift: bool) -> Action {
+        let Some(typing) = self.typing.as_mut() else {
+            return if vk == VK_SPACE && self.playing.is_some() {
+                self.paused = !self.paused;
+                Action::Pause
+            } else {
+                Action::None
+            };
+        };
+        match vk {
+            VK_ENTER => {
+                let query = typing.trim().to_string();
+                self.typing = None;
+                if query.is_empty() {
+                    return Action::Redraw;
+                }
+                self.query = query.clone();
+                Action::Search(query)
+            }
+            VK_ESCAPE => {
+                self.typing = None;
+                Action::Redraw
+            }
+            VK_BACKSPACE => {
+                typing.pop();
+                Action::Redraw
+            }
+            _ => match typed(vk, shift) {
+                Some(c) if typing.chars().count() < LONGEST => {
+                    typing.push(c);
+                    Action::Redraw
+                }
+                _ => Action::None,
+            },
+        }
+    }
+
+    /// The screen as it is now, over `backdrop`, with the player's name pill at the top.
+    pub fn draw(&self, backdrop: &Art, pill: Option<&Art>) -> Art {
+        let (width, height) = SCREEN;
+        let mut canvas = draw::canvas(width, height, [15, 15, 15, 255]);
+        let all = (0, i64::from(height));
+        draw::picture(&mut canvas, backdrop, 0, 0, all);
+        match pill {
+            Some(pill) => {
+                let x = HEADER.x as i64 + (HEADER.width as i64 - i64::from(pill.width)) / 2;
+                let y = HEADER.y as i64 + (HEADER.height as i64 - i64::from(pill.height)) / 2;
+                draw::picture(&mut canvas, pill, x, y, all);
+            }
+            None => {
+                let size = 34.0;
+                let name = "PengTube";
+                let x = (width as f32 - draw::width(draw::bold(), size, name)) / 2.0;
+                draw::text(&mut canvas, draw::bold(), size, name, (x, 46.0), WHITE, all);
+            }
+        }
+        self.draw_search(&mut canvas);
+        self.draw_switch(&mut canvas);
+        self.draw_feed(&mut canvas);
+        canvas
+    }
+
+    fn draw_search(&self, canvas: &mut Art) {
+        let all = (0, i64::from(SCREEN.1));
+        let radius = SEARCH.height / 2.0;
+        draw::fill(canvas, SEARCH, radius, FIELD);
+        let size = 22.0;
+        let room = SEARCH.width - 48.0;
+        let (shown, colour) = match &self.typing {
+            Some(typing) => {
+                // The end of what is typed shows, then the cursor.
+                let mut shown = format!("{typing}|");
+                while draw::width(draw::regular(), size, &shown) > room {
+                    shown.remove(0);
+                }
+                (shown, WHITE)
+            }
+            None if self.query.is_empty() => ("Search".to_string(), GREY),
+            None => {
+                let lines = draw::wrap(draw::regular(), size, &self.query, room, 1);
+                (lines.into_iter().next().unwrap_or_default(), WHITE)
+            }
+        };
+        let baseline = SEARCH.y + SEARCH.height / 2.0 + 8.0;
+        let at = (SEARCH.x + 24.0, baseline);
+        draw::text(canvas, draw::regular(), size, &shown, at, colour, all);
+        if self.typing.is_some() {
+            draw::outline(canvas, SEARCH, radius, 2.5, RED);
+        } else if self.spot == SEARCH_SPOT {
+            draw::outline(canvas, SEARCH, radius, 2.5, WHITE);
+        }
+    }
+
+    fn draw_switch(&self, canvas: &mut Art) {
+        let all = (0, i64::from(SCREEN.1));
+        let size = 18.0;
+        let baseline = SWITCH.y + SWITCH.height / 2.0 + 6.0;
+        let words = "Keep playing when closed";
+        let at = (SWITCH.x + 16.0, baseline);
+        draw::text(canvas, draw::regular(), size, words, at, WHITE, all);
+        // The switch itself, at the right: red and to the right when on.
+        let track = Rect {
+            x: SWITCH.x + SWITCH.width - 70.0,
+            y: SWITCH.y + 7.0,
+            width: 52.0,
+            height: 20.0,
+        };
+        let on = self.background;
+        draw::fill(
+            canvas,
+            track,
+            10.0,
+            if on { RED } else { [90, 90, 90, 255] },
+        );
+        let knob = Rect {
+            x: if on {
+                track.x + track.width - 20.0
+            } else {
+                track.x + 2.0
+            },
+            y: track.y + 1.0,
+            width: 18.0,
+            height: 18.0,
+        };
+        draw::fill(canvas, knob, 9.0, WHITE);
+        if self.spot == SWITCH_SPOT {
+            draw::outline(canvas, SWITCH, SWITCH.height / 2.0, 2.5, WHITE);
+        }
+    }
+
+    fn draw_feed(&self, canvas: &mut Art) {
+        let top = self.feed_top();
+        let clip = (top as i64, i64::from(SCREEN.1));
+        if let Some(note) = &self.note {
+            let size = 22.0;
+            let x = (SCREEN.0 as f32 - draw::width(draw::regular(), size, note)) / 2.0;
+            draw::text(
+                canvas,
+                draw::regular(),
+                size,
+                note,
+                (x, top + 60.0),
+                GREY,
+                clip,
+            );
+            return;
+        }
+        for (row, entry) in self.entries.iter().enumerate().skip(self.top) {
+            let y = top + (row - self.top) as f32 * ROW;
+            if y >= SCREEN.1 as f32 {
+                break;
+            }
+            let thumb_at = (12, y as i64 + 6);
+            match &entry.thumb {
+                Some(thumb) => draw::picture(canvas, thumb, thumb_at.0, thumb_at.1, clip),
+                None => {
+                    let rect = Rect {
+                        x: thumb_at.0 as f32,
+                        y: thumb_at.1 as f32,
+                        width: THUMB.0 as f32,
+                        height: THUMB.1 as f32,
+                    };
+                    draw::fill(canvas, rect, 0.0, FIELD);
+                }
+            }
+            if !entry.length.is_empty() {
+                let size = 14.0;
+                let w = draw::width(draw::bold(), size, &entry.length);
+                let tag = Rect {
+                    x: 12.0 + THUMB.0 as f32 - w - 12.0,
+                    y: y + 6.0 + THUMB.1 as f32 - 22.0,
+                    width: w + 8.0,
+                    height: 18.0,
+                };
+                draw::fill(canvas, tag, 4.0, [0, 0, 0, 200]);
+                let at = (tag.x + 4.0, tag.y + 14.0);
+                draw::text(canvas, draw::bold(), size, &entry.length, at, WHITE, clip);
+            }
+            let x = 12.0 + THUMB.0 as f32 + 14.0;
+            let room = SCREEN.0 as f32 - x - 12.0;
+            let size = 19.0;
+            let lines = draw::wrap(draw::bold(), size, &entry.title, room, 3);
+            for (n, line) in lines.iter().enumerate() {
+                let at = (x, y + 30.0 + n as f32 * 24.0);
+                draw::text(canvas, draw::bold(), size, line, at, WHITE, clip);
+            }
+            let under = draw::wrap(draw::regular(), 15.0, &entry.channel, room, 1);
+            if let Some(channel) = under.first() {
+                let at = (x, y + 32.0 + lines.len() as f32 * 24.0);
+                draw::text(canvas, draw::regular(), 15.0, channel, at, GREY, clip);
+            }
+            let rect = Rect {
+                x: 4.0,
+                y: y + 1.0,
+                width: SCREEN.0 as f32 - 8.0,
+                height: ROW - 2.0,
+            };
+            if self.playing.as_deref() == Some(entry.id.as_str()) {
+                let bar = Rect {
+                    x: 4.0,
+                    y: y + 6.0,
+                    width: 4.0,
+                    height: THUMB.1 as f32,
+                };
+                draw::fill(canvas, bar, 0.0, RED);
+            }
+            if self.spot == FIRST_ROW + row {
+                draw::outline(canvas, rect, 12.0, 3.0, WHITE);
+            }
+        }
+    }
+}
+
+pub const VK_BACKSPACE: u8 = 0x08;
+pub const VK_ENTER: u8 = 0x0d;
+pub const VK_ESCAPE: u8 = 0x1b;
+pub const VK_SPACE: u8 = 0x20;
+
+/// The character a key types, on a US layout: letters, digits, space and a little punctuation.
+pub fn typed(vk: u8, shift: bool) -> Option<char> {
+    let c = match vk {
+        0x41..=0x5a if shift => vk as char,
+        0x41..=0x5a => (vk as char).to_ascii_lowercase(),
+        b'1' if shift => '!',
+        b'7' if shift => '&',
+        0x30..=0x39 => vk as char,
+        VK_SPACE => ' ',
+        0xbd if shift => '_',
+        0xbd => '-',
+        0xde if shift => '"',
+        0xde => '\'',
+        0xbc => ',',
+        0xbe => '.',
+        0xbf if shift => '?',
+        0xbf => '/',
+        0xba if shift => ':',
+        _ => return None,
+    };
+    Some(c)
+}
+
+/// Searches for penguins, one picked at random the first time PengTube opens.
+pub const PENGUINS: [&str; 100] = [
+    "penguin videos",
+    "funny penguins",
+    "baby penguins",
+    "emperor penguins",
+    "penguin march",
+    "penguin slide",
+    "penguin chick",
+    "penguins waddling",
+    "penguin colony",
+    "king penguins",
+    "gentoo penguins",
+    "adelie penguins",
+    "chinstrap penguins",
+    "rockhopper penguins",
+    "macaroni penguins",
+    "little blue penguin",
+    "fairy penguins",
+    "african penguins",
+    "humboldt penguins",
+    "galapagos penguins",
+    "yellow eyed penguin",
+    "magellanic penguins",
+    "penguin documentary",
+    "penguins swimming",
+    "penguins underwater",
+    "penguin dive",
+    "penguins jumping",
+    "penguin falls over",
+    "penguin fails",
+    "penguins in snow",
+    "penguin parade",
+    "penguin huddle",
+    "penguin feeding",
+    "penguin pebble gift",
+    "penguin dance",
+    "penguin sounds",
+    "penguin noises",
+    "penguin calls",
+    "penguin family",
+    "penguin parents",
+    "penguin egg hatching",
+    "penguin nursery",
+    "penguin aquarium",
+    "zoo penguins",
+    "penguin keeper",
+    "penguin walk",
+    "penguin tickles",
+    "penguin hugs",
+    "penguin vs seal",
+    "penguins antarctica",
+    "antarctic wildlife",
+    "penguin island",
+    "penguin beach",
+    "penguin rescue",
+    "penguin rehab",
+    "penguin cam",
+    "penguin live cam",
+    "penguin bloopers",
+    "penguins being silly",
+    "cute penguins",
+    "penguin compilation",
+    "penguin cuddles",
+    "penguin facts",
+    "penguin ice slide",
+    "penguin belly slide",
+    "tobogganing penguins",
+    "penguin chase",
+    "penguin steals",
+    "penguin pebble theft",
+    "penguins and puffins",
+    "penguin field trip",
+    "penguin goes shopping",
+    "penguin visits aquarium",
+    "penguin explores museum",
+    "penguins meet otters",
+    "penguin and cat",
+    "penguin and dog",
+    "penguin snowstorm",
+    "penguins in rain",
+    "penguin molting",
+    "fluffy penguin chick",
+    "giant penguin chick",
+    "penguin first swim",
+    "penguin learns to swim",
+    "penguin bath",
+    "penguin grooming",
+    "penguin yawning",
+    "sleepy penguins",
+    "penguin naps",
+    "penguin standing still",
+    "penguin stare",
+    "penguin talking",
+    "penguin argument",
+    "penguins fighting",
+    "penguin love",
+    "penguin couple",
+    "penguin reunion",
+    "penguin migration",
+    "penguin highway",
+    "penguin rush hour",
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: &str) -> Entry {
+        Entry {
+            id: id.to_string(),
+            title: format!("video {id}"),
+            channel: "someone".into(),
+            length: "1:00".into(),
+            thumb: None,
+        }
+    }
+
+    fn app_with(rows: usize) -> App {
+        let mut app = App::new("penguins".into(), false);
+        app.found((0..rows).map(|n| entry(&n.to_string())).collect());
+        app
+    }
+
+    #[test]
+    fn the_highlight_moves_through_the_search_box_the_switch_and_the_feed() {
+        let cases = [
+            (
+                "down from the search box",
+                SEARCH_SPOT,
+                nav::DOWN,
+                SWITCH_SPOT,
+            ),
+            ("down onto the feed", SWITCH_SPOT, nav::DOWN, FIRST_ROW),
+            ("down the feed", FIRST_ROW, nav::DOWN, FIRST_ROW + 1),
+            (
+                "not past the last row",
+                FIRST_ROW + 4,
+                nav::DOWN,
+                FIRST_ROW + 4,
+            ),
+            ("up to the switch", FIRST_ROW, nav::UP, SWITCH_SPOT),
+            (
+                "not above the search box",
+                SEARCH_SPOT,
+                nav::UP,
+                SEARCH_SPOT,
+            ),
+            ("sideways does nothing", FIRST_ROW, nav::LEFT, FIRST_ROW),
+        ];
+        for (name, from, press, want) in cases {
+            let mut app = app_with(5);
+            app.spot = from;
+            app.press(press);
+            assert_eq!(app.spot, want, "{name}");
+        }
+    }
+
+    #[test]
+    fn accept_does_what_the_highlight_is_on() {
+        let cases = [
+            ("a row plays", FIRST_ROW + 2, Action::Play(2)),
+            ("the switch switches", SWITCH_SPOT, Action::Background(true)),
+            ("the search box takes typing", SEARCH_SPOT, Action::Redraw),
+        ];
+        for (name, spot, want) in cases {
+            let mut app = app_with(5);
+            app.spot = spot;
+            assert_eq!(app.press(nav::ACCEPT), want, "{name}");
+        }
+        let mut app = app_with(5);
+        assert_eq!(app.press(nav::BACK), Action::Close, "back closes");
+    }
+
+    #[test]
+    fn the_feed_scrolls_to_keep_the_highlight_shown() {
+        let mut app = app_with(30);
+        let shown = app.rows_shown();
+        for _ in 0..shown + 3 {
+            app.press(nav::DOWN);
+        }
+        let row = app.spot - FIRST_ROW;
+        assert!(row >= app.top && row < app.top + shown, "the row is shown");
+        assert!(app.top > 0, "the feed moved");
+        for _ in 0..40 {
+            app.press(nav::UP);
+        }
+        assert_eq!((app.spot, app.top), (SEARCH_SPOT, 0), "back at the top");
+    }
+
+    #[test]
+    fn typing_edits_the_search_until_enter_or_escape() {
+        let type_keys = |app: &mut App, keys: &[(u8, bool)]| {
+            keys.iter().map(|&(vk, shift)| app.key(vk, shift)).last()
+        };
+        let mut app = app_with(3);
+        app.spot = SEARCH_SPOT;
+        app.press(nav::ACCEPT);
+        assert_eq!(
+            app.typing.as_deref(),
+            Some("penguins"),
+            "starts from the search"
+        );
+        let keys = [
+            (VK_BACKSPACE, false),
+            (b'S', true),
+            (VK_SPACE, false),
+            (b'1', true),
+        ];
+        type_keys(&mut app, &keys);
+        assert_eq!(app.typing.as_deref(), Some("penguinS !"));
+        assert_eq!(
+            app.press(nav::DOWN),
+            Action::None,
+            "the arrows wait while typing"
+        );
+        assert_eq!(
+            app.key(VK_ENTER, false),
+            Action::Search("penguinS !".into())
+        );
+        assert_eq!(
+            (app.typing.as_deref(), app.query.as_str()),
+            (None, "penguinS !")
+        );
+
+        app.press(nav::ACCEPT);
+        type_keys(&mut app, &[(b'X', false)]);
+        app.key(VK_ESCAPE, false);
+        assert_eq!(
+            (app.typing.as_deref(), app.query.as_str()),
+            (None, "penguinS !"),
+            "escape keeps the search as it was"
+        );
+    }
+
+    #[test]
+    fn keys_type_what_a_us_keyboard_does() {
+        let cases = [
+            ('a', 0x41, false),
+            ('A', 0x41, true),
+            ('7', 0x37, false),
+            ('&', 0x37, true),
+            ('-', 0xbd, false),
+            ('?', 0xbf, true),
+            (' ', VK_SPACE, false),
+        ];
+        for (want, vk, shift) in cases {
+            assert_eq!(typed(vk, shift), Some(want), "{vk:#x} shift {shift}");
+        }
+        assert_eq!(typed(0x70, false), None, "F1 types nothing");
+    }
+
+    #[test]
+    fn space_pauses_only_what_plays() {
+        let mut app = app_with(2);
+        assert_eq!(app.key(VK_SPACE, false), Action::None, "nothing playing");
+        app.play(0);
+        assert_eq!(app.key(VK_SPACE, false), Action::Pause);
+        assert!(app.paused);
+    }
+
+    #[test]
+    fn the_screen_draws_with_and_without_a_video() {
+        let backdrop = draw::canvas(SCREEN.0, SCREEN.1, [15, 15, 15, 255]);
+        let mut app = app_with(12);
+        let still = app.draw(&backdrop, None);
+        app.play(0);
+        let playing = app.draw(&backdrop, None);
+        assert_eq!(still.rgba.len(), (SCREEN.0 * SCREEN.1 * 4) as usize);
+        assert_ne!(still.rgba, playing.rgba, "the feed moves under the video");
+        let mut names = PENGUINS.to_vec();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), PENGUINS.len(), "every penguin search differs");
+    }
+}

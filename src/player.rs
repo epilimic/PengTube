@@ -12,14 +12,11 @@ use std::time::{Duration, Instant};
 
 use pengvin_mod::session::Session;
 
+use crate::ui::{VIDEO, VIDEO_AT};
 use crate::{home, launch};
 
-/// Frames a second, and the picture's size on the phone's screen. The screen is shown stretched
-/// sideways, so a 16:9 picture is drawn taller than 9/16 of its width to look 16:9 on the phone.
+/// Frames a second.
 const FPS: u32 = 30;
-pub const VIDEO: (u32, u32) = (512, 326);
-/// Where the picture goes on the phone's screen.
-pub const VIDEO_AT: (u32, u32) = (0, 100);
 const RATE: u32 = 48_000;
 const CHANNELS: u16 = 2;
 /// How much sound to keep queued ahead of what plays.
@@ -31,14 +28,35 @@ const SOUND_CHUNK: usize = 1024 * CHANNELS as usize * 4;
 const SOUND_CHUNKS_AHEAD: usize = 10 * RATE as usize / 1024;
 
 /// A video playing, stopped when dropped: its threads stop reading, and the programs end when
-/// they next write.
+/// they next write. While paused the sound and the pictures wait; while not shown the sound plays
+/// on and the pictures are not painted.
 pub struct Player {
     stop: Arc<AtomicBool>,
+    pub paused: Arc<AtomicBool>,
+    pub shown: Arc<AtomicBool>,
 }
 
 impl Drop for Player {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+    }
+}
+
+/// A player's switches, for its threads.
+#[derive(Clone)]
+struct Flags {
+    stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    shown: Arc<AtomicBool>,
+}
+
+impl Flags {
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    fn paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
     }
 }
 
@@ -54,16 +72,22 @@ impl Player {
     pub fn start(screen: u64, what: String) -> Player {
         let player = Player {
             stop: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicBool::new(false)),
+            shown: Arc::new(AtomicBool::new(true)),
         };
-        let stop = Arc::clone(&player.stop);
+        let flags = Flags {
+            stop: Arc::clone(&player.stop),
+            paused: Arc::clone(&player.paused),
+            shown: Arc::clone(&player.shown),
+        };
         let spawned = std::thread::Builder::new()
             .name("pengtube-player".into())
             .spawn(move || {
                 let Some(session) = crate::session() else {
                     return;
                 };
-                if let Err(e) = play(session, screen, &what, &stop)
-                    && !stop.load(Ordering::Acquire)
+                if let Err(e) = play(session, screen, &what, &flags)
+                    && !flags.stop.load(Ordering::Acquire)
                 {
                     session
                         .host
@@ -95,12 +119,7 @@ fn log_lines(name: &'static str, from: File, most: usize) -> std::thread::JoinHa
     })
 }
 
-fn play(
-    session: &'static Session,
-    screen: u64,
-    what: &str,
-    stop: &Arc<AtomicBool>,
-) -> Result<(), String> {
+fn play(session: &'static Session, screen: u64, what: &str, flags: &Flags) -> Result<(), String> {
     // A file on this computer plays as it is; anything else yt-dlp fetches from YouTube, a link
     // or the first video words find, and hands to ffmpeg as it comes.
     let file = std::path::Path::new(what).is_file();
@@ -143,7 +162,7 @@ fn play(
     let launch::Opened { out, err, extra } = launch::run(stages, 1)?;
     log_lines("player", err, 20);
     let sound = extra.into_iter().next().ok_or("no sound")?;
-    if stop.load(Ordering::Acquire) {
+    if flags.stopped() {
         return Ok(());
     }
     let (width, height) = VIDEO;
@@ -155,16 +174,16 @@ fn play(
         stream: Mutex::new(None),
         started: Mutex::new(None),
     });
-    let (sound_clock, sound_stop) = (Arc::clone(&clock), Arc::clone(stop));
+    let (sound_clock, sound_flags) = (Arc::clone(&clock), flags.clone());
     std::thread::Builder::new()
         .name("pengtube-sound".into())
         .spawn(move || {
             if let Some(session) = crate::session() {
-                feed_sound(session, samples, &sound_clock, &sound_stop);
+                feed_sound(session, samples, &sound_clock, &sound_flags);
             }
         })
         .map_err(|e| e.to_string())?;
-    show_pictures(session, screen, frames, &clock, stop);
+    show_pictures(session, screen, frames, &clock, flags);
     Ok(())
 }
 
@@ -185,7 +204,7 @@ fn read_ahead(mut from: File, size: usize, most: usize) -> Receiver<Vec<u8>> {
 }
 
 /// Copies the decoded sound into a mod audio stream, keeping [`AHEAD`] of it queued.
-fn feed_sound(session: &Session, from: Receiver<Vec<u8>>, clock: &Clock, stop: &AtomicBool) {
+fn feed_sound(session: &Session, from: Receiver<Vec<u8>>, clock: &Clock, flags: &Flags) {
     let Some(stream) = session.streams.open(RATE, CHANNELS, 1.0) else {
         session
             .host
@@ -195,7 +214,7 @@ fn feed_sound(session: &Session, from: Receiver<Vec<u8>>, clock: &Clock, stop: &
     *clock.stream.lock().unwrap_or_else(|e| e.into_inner()) = Some(stream);
     let ahead = (AHEAD.as_secs_f64() * f64::from(RATE)) as usize * usize::from(CHANNELS);
     let mut samples = Vec::with_capacity(SOUND_CHUNK / 4);
-    while !stop.load(Ordering::Acquire) {
+    while !flags.stopped() {
         let Ok(bytes) = from.recv() else {
             break;
         };
@@ -208,8 +227,8 @@ fn feed_sound(session: &Session, from: Receiver<Vec<u8>>, clock: &Clock, stop: &
                 .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
         );
         let mut rest = &samples[..];
-        while !rest.is_empty() && !stop.load(Ordering::Acquire) {
-            if session.streams.queued(stream) > ahead {
+        while !rest.is_empty() && !flags.stopped() {
+            if flags.paused() || session.streams.queued(stream) > ahead {
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
@@ -227,7 +246,7 @@ fn feed_sound(session: &Session, from: Receiver<Vec<u8>>, clock: &Clock, stop: &
         }
     }
     // Let what is queued play out unless stopped.
-    while !stop.load(Ordering::Acquire) && session.streams.queued(stream) > 0 {
+    while !flags.stopped() && session.streams.queued(stream) > 0 {
         std::thread::sleep(Duration::from_millis(20));
     }
     session.streams.close(stream);
@@ -253,22 +272,27 @@ fn show_pictures(
     screen: u64,
     from: Receiver<Vec<u8>>,
     clock: &Clock,
-    stop: &AtomicBool,
+    flags: &Flags,
 ) {
     let (width, height) = VIDEO;
     let rect = (VIDEO_AT.0, VIDEO_AT.1, width, height);
     let when = home::points();
     let begun = Instant::now();
     let mut index = 0u64;
-    while !stop.load(Ordering::Acquire) {
+    let mut painted = false;
+    while !flags.stopped() {
         let Ok(frame) = from.recv() else {
             break;
         };
         let due = index as f64 / f64::from(FPS);
         index += 1;
         loop {
-            if stop.load(Ordering::Acquire) {
-                return;
+            if flags.stopped() {
+                break;
+            }
+            if flags.paused() {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
             }
             // Without sound yet, the pictures wait for it for a moment, then keep their own time.
             let now = heard(session, clock).unwrap_or_else(|| {
@@ -281,47 +305,17 @@ fn show_pictures(
             std::thread::sleep(Duration::from_secs_f64((due - now).clamp(0.001, 0.01)));
         }
         let late = heard(session, clock).is_some_and(|now| now - due > 2.0 / f64::from(FPS));
-        if !late {
+        let shown = flags.shown.load(Ordering::Acquire);
+        if shown && !late {
             session
                 .screens
                 .paint_when(screen, 0, rect, &frame, 0, &when, home::NEEDED);
+            painted = true;
+        } else if !shown && painted {
+            session.screens.paint(screen, 0, rect, &[]);
+            painted = false;
         }
     }
     // A frame painted after PengTube closed would stay; the last word is to paint nothing.
     session.screens.paint(screen, 0, rect, &[]);
-}
-
-/// What to play, from `<mod>.ini`: the `play` line, a link or words to search for.
-pub fn wanted(ini: &str) -> Option<String> {
-    ini.lines()
-        .map(str::trim)
-        .filter(|line| !line.starts_with(['#', ';']))
-        .filter_map(|line| line.split_once('='))
-        .find(|(key, _)| key.trim().eq_ignore_ascii_case("play"))
-        .map(|(_, value)| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_ini_names_what_to_play() {
-        let cases = [
-            (
-                "a link",
-                "play = https://youtu.be/x",
-                Some("https://youtu.be/x"),
-            ),
-            ("words", "[pengtube]\nplay=lofi beats\n", Some("lofi beats")),
-            ("any case", "Play = a", Some("a")),
-            ("commented out", "# play = a\n; play = b", None),
-            ("empty", "play =", None),
-            ("missing", "volume = 1", None),
-        ];
-        for (name, ini, want) in cases {
-            assert_eq!(wanted(ini).as_deref(), want, "{name}");
-        }
-    }
 }

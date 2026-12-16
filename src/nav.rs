@@ -1,6 +1,6 @@
 //! Moving between the title's icons and PengTube's: the title's carousel ends at the last icon of
 //! its last row, and PengTube's icon becomes the next one; up is the only way back to the title's
-//! icons, and accept opens PengTube until back closes it. Presses that move to, on or away from
+//! icons, and accept opens PengTube, which then takes every press until it closes. Presses that move to, on or away from
 //! PengTube's icon, and every press while it is open, are hidden from the title until they are let
 //! go, so its own selection stays where it was.
 
@@ -39,7 +39,8 @@ pub enum Moved {
     /// Away from PengTube's icon by up, or 0 when the home screen went.
     Out(u8),
     Opened,
-    Closed,
+    /// Presses made while PengTube is open, for it to act on.
+    Pressed(u8),
 }
 
 impl Nav {
@@ -85,10 +86,10 @@ impl Nav {
             }
             if self.open {
                 s.hidden |= press;
-                if press == BACK {
-                    self.open = false;
-                    moved = Moved::Closed;
-                }
+                moved = match moved {
+                    Moved::Pressed(all) => Moved::Pressed(all | press),
+                    _ => Moved::Pressed(press),
+                };
             } else if self.ours && press != BACK {
                 s.hidden |= press;
                 if press == UP {
@@ -256,22 +257,31 @@ mod tests {
     }
 
     #[test]
-    fn while_pengtube_is_open_every_press_is_its_own_and_back_closes_it() {
+    fn while_pengtube_is_open_every_press_is_its_own() {
         let cases = [
-            ("up", UP, (UP, Moved::No), true),
-            ("down", DOWN, (DOWN, Moved::No), true),
-            ("left", LEFT, (LEFT, Moved::No), true),
-            ("accept", ACCEPT, (ACCEPT, Moved::No), true),
-            ("back", BACK, (BACK, Moved::Closed), false),
+            ("up", UP),
+            ("down", DOWN),
+            ("left", LEFT),
+            ("accept", ACCEPT),
+            ("back", BACK),
         ];
-        for (name, press, want, open) in cases {
+        for (name, press) in cases {
             let mut nav = Nav::new();
             nav.ours = true;
             nav.open = true;
+            let want = (press, Moved::Pressed(press));
             assert_eq!(tap(&mut nav, press, Some(LAST)), want, "{name}");
-            assert_eq!(nav.open, open, "{name}: open after");
+            assert!(nav.open, "{name}: PengTube decides when it closes");
             assert!(nav.ours, "{name}: PengTube's icon stays selected");
         }
+        let mut nav = Nav::new();
+        nav.ours = true;
+        nav.open = true;
+        assert_eq!(
+            nav.poll(PAD, UP | ACCEPT, Some(LAST), LAST, true),
+            (UP | ACCEPT, Moved::Pressed(UP | ACCEPT)),
+            "presses together come together"
+        );
         let mut nav = Nav::new();
         nav.ours = true;
         assert_eq!(

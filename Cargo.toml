@@ -11,6 +11,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
+fontdue = "0.9.5"
 pengvin-mod = { git = "https://github.com/lobomfz/PengVIn", package = "pengvin-mod" }
 png = "0.17"
 
