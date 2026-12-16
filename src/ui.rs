@@ -301,9 +301,8 @@ impl App {
             };
             draw::outline(canvas, ring, ring.height / 2.0, 2.5, WHITE);
         }
-        let size = 22.0;
-        let left = BUTTON.x + BUTTON.width + 14.0;
-        let room = SEARCH.x + SEARCH.width - left - 24.0;
+        let size = SEARCH_TEXT;
+        let (left, room) = search_text();
         let (shown, colour) = match &self.typing {
             Some(typing) => {
                 // The end of what is typed shows, then the cursor.
@@ -509,6 +508,15 @@ impl Repeat {
         self.key = Some((vk, now + REPEAT_EVERY));
         Some(vk)
     }
+}
+
+/// The size of the search box's text.
+const SEARCH_TEXT: f32 = 22.0;
+
+/// Where the search box's text starts, and how wide it may be.
+fn search_text() -> (f32, f32) {
+    let left = BUTTON.x + BUTTON.width + 14.0;
+    (left, SEARCH.x + SEARCH.width - left - 24.0)
 }
 
 /// Searches for penguins: one picked at random the first time PengTube opens, and each time the
@@ -821,5 +829,10 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), penguins.len(), "every penguin search differs");
+        let room = search_text().1;
+        for search in penguins {
+            let width = draw::width(draw::regular(), SEARCH_TEXT, search);
+            assert!(width <= room, "{search} fits the search box");
+        }
     }
 }
