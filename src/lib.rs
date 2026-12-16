@@ -25,9 +25,12 @@ const MINOR: u16 = 7;
 /// the title's ring while PengTube's icon is selected; 0 before they are registered.
 static WATCHER: AtomicU64 = AtomicU64::new(0);
 static COVER: AtomicU64 = AtomicU64::new(0);
+/// The watcher that shows the player's name pill while PengTube's icon is selected.
+static PILL: AtomicU64 = AtomicU64::new(0);
 
 /// PengTube's icon, plain and with the selection ring.
-static ART: OnceLock<(art::Art, art::Art)> = OnceLock::new();
+/// PengTube's icon, plain and with the selection ring, and the player's name pill if there is one.
+static ART: OnceLock<(art::Art, art::Art, Option<art::Art>)> = OnceLock::new();
 
 /// What PengTube knows of the phone: the selection, and from the latest read whether the home
 /// screen shows, the title's selection on it, and the read itself.
@@ -104,6 +107,7 @@ pub unsafe extern "C" fn pengvin_mod_v2(
         art::resize(&icon, art::SIZE.0, art::SIZE.1)
     });
     let ring_art = load_art(session, beside("-ring"), "ring").unwrap_or_else(home::ring);
+    let pill_art = load_art(session, beside("-pill"), "name pill");
     let (width, height) = home::SCREEN;
     let (read_x, read_y, read_width, read_height) = home::READ;
     let watcher = |read: bool| ScreenWatcher {
@@ -120,8 +124,9 @@ pub unsafe extern "C" fn pengvin_mod_v2(
     let handles = (
         session.screens.watch(&watcher(true), 0),
         session.screens.watch(&watcher(false), 0),
+        session.screens.watch(&watcher(false), 0),
     );
-    let (Some(icon), Some(cover)) = handles else {
+    let (Some(icon), Some(cover), Some(pill)) = handles else {
         session
             .host
             .log("PengTube: PengVIn refused to show the phone's screen");
@@ -129,8 +134,9 @@ pub unsafe extern "C" fn pengvin_mod_v2(
     };
     WATCHER.store(icon, Ordering::Release);
     COVER.store(cover, Ordering::Release);
+    PILL.store(pill, Ordering::Release);
     let ringed = art::over(&icon_art, &ring_art);
-    let _ = ART.set((icon_art, ringed));
+    let _ = ART.set((icon_art, ringed, pill_art));
     if !paint_icon(session, false) {
         session
             .host
@@ -169,11 +175,35 @@ fn load_art(session: &Session, path: Option<PathBuf>, what: &str) -> Option<art:
     }
 }
 
-/// Paints PengTube's icon, with the ring when `selected`, on frames that show the home screen.
+/// Paints PengTube's icon, with the ring and the player's name pill when `selected`, on frames
+/// that show the home screen.
 fn paint_icon(session: &Session, selected: bool) -> bool {
-    let Some((plain, ringed)) = ART.get() else {
+    let Some((plain, ringed, pill)) = ART.get() else {
         return false;
     };
+    if let Some(pill) = pill {
+        let handle = PILL.load(Ordering::Acquire);
+        let rect = home::pill_rect(pill.width, pill.height);
+        let rgba: &[u8] = if selected { &pill.rgba } else { &[] };
+        let when = home::points();
+        let shown = session.screens.paint_when(
+            handle,
+            0,
+            rect,
+            rgba,
+            ScreenPaint::BLEND,
+            &when,
+            home::NEEDED,
+        );
+        if selected && !shown {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                session
+                    .host
+                    .log("PengTube: the name pill does not fit on the phone's screen")
+            });
+        }
+    }
     let art = if selected { ringed } else { plain };
     session.screens.paint_when(
         WATCHER.load(Ordering::Acquire),

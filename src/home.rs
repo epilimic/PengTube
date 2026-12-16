@@ -33,6 +33,8 @@ const ICON_RADII: (f32, f32) = (37.5, 42.5);
 const RING: [u8; 3] = [0xf9, 0xf9, 0xf9];
 const RING_GAP: f32 = 4.0;
 const RING_WIDTH: f32 = 2.5;
+/// The centre of the pill under the icons that holds the selected app's name.
+const PILL_CENTRE: (f32, f32) = (256.0, 885.0);
 /// The centre of PengTube's spot.
 const ICON_CENTRE: (f32, f32) = (FIRST_ICON.0, FIRST_ICON.1 + ROWS as f32 * ROW_STEP);
 
@@ -146,6 +148,13 @@ pub fn points() -> Vec<ScreenPoint> {
 pub fn icon_rect(width: u32, height: u32) -> (u32, u32, u32, u32) {
     let x = (ICON_CENTRE.0 - width as f32 / 2.0).round() as u32;
     let y = (ICON_CENTRE.1 - height as f32 / 2.0).round() as u32;
+    (x, y, width, height)
+}
+
+/// Where a name pill of `width` x `height` goes, centred on the title's: `(x, y, width, height)`.
+pub fn pill_rect(width: u32, height: u32) -> (u32, u32, u32, u32) {
+    let x = (PILL_CENTRE.0 - width as f32 / 2.0).round().max(0.0) as u32;
+    let y = (PILL_CENTRE.1 - height as f32 / 2.0).round().max(0.0) as u32;
     (x, y, width, height)
 }
 
@@ -460,6 +469,18 @@ mod tests {
         ];
         for (name, (x, y), want) in cases {
             assert_eq!(ringed.at(x, y), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_name_pill_is_centred_on_the_title_s() {
+        let cases = [
+            ("even", (200, 40), (156, 865, 200, 40)),
+            ("odd", (201, 41), (156, 865, 201, 41)),
+            ("the screen's width", (512, 40), (0, 865, 512, 40)),
+        ];
+        for (name, (w, h), want) in cases {
+            assert_eq!(pill_rect(w, h), want, "{name}");
         }
     }
 
