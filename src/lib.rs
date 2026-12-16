@@ -11,6 +11,7 @@ mod draw;
 mod feed;
 mod home;
 mod launch;
+mod marquee;
 mod nav;
 mod player;
 mod steer;
@@ -150,8 +151,9 @@ pub unsafe extern "C" fn pengvin_mod_entry(
         session.screens().watch(&watcher(false), 0),
         session.screens().watch(&watcher(false), 0),
         session.screens().watch(&watcher(false), 0),
+        session.screens().watch(&watcher(false), 0),
     );
-    let (Some(icon), Some(cover), Some(pill), Some(app), Some(video)) = handles else {
+    let (Some(icon), Some(cover), Some(pill), Some(app), Some(video), Some(title)) = handles else {
         session.log(
             LogLevel::Info,
             "PengTube: PengVIn refused to show the phone's screen",
@@ -161,6 +163,7 @@ pub unsafe extern "C" fn pengvin_mod_entry(
     WATCHER.store(icon, Ordering::Release);
     COVER.store(cover, Ordering::Release);
     PILL.store(pill, Ordering::Release);
+    marquee::HANDLE.store(title, Ordering::Release);
     let saved = Path::new(session.data_dir()).join("state.txt");
     app::start(saved, app_art, pill_art.as_ref(), &icon_art, (app, video));
     let ringed = art::over(&icon_art, &ring_art);
@@ -466,6 +469,7 @@ unsafe extern "C" fn on_tick(_user: usize, _frame: u32, _elapsed: f64, _player: 
     };
     // Held keys are polled every frame too, so a held key repeats.
     on_keys(&held());
+    marquee::tick(session, std::time::Instant::now());
     let mut phone = PHONE.lock().unwrap_or_else(|e| e.into_inner());
     let unseen = phone.seen.is_none_or(|seen| seen.elapsed() > UNSEEN);
     if phone.home && unseen {

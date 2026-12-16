@@ -1,6 +1,6 @@
 //! PengTube's screen while it is open, kept between openings: the search, the feed, the highlight
 //! and the video stay as they were. Each time the title starts, the first opening searches for
-//! penguins; the switch is saved beside the mod.
+//! penguins; the switches are saved beside the mod.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -13,7 +13,7 @@ use crate::ui::{self, Action, App};
 use crate::{feed, home, player};
 
 static APP: Mutex<Option<App>> = Mutex::new(None);
-/// Where the switch is saved.
+/// Where the switches are saved.
 static SAVED: OnceLock<PathBuf> = OnceLock::new();
 /// The screen's backdrop, and the player's name pill sized for the top.
 static BACKDROP: OnceLock<Art> = OnceLock::new();
@@ -41,7 +41,7 @@ pub static PLAYING: Mutex<Playing> = Mutex::new(Playing {
     paused_by_closing: false,
 });
 
-/// Sets the screen up at load: `saved` is where the switch is kept.
+/// Sets the screen up at load: `saved` is where the switches are kept.
 pub fn start(
     saved: PathBuf,
     backdrop: Art,
@@ -53,6 +53,7 @@ pub fn start(
     // Each time the title starts, PengTube first opens on penguins.
     let query = random_penguins("").to_string();
     let background = setting(&text, "background").is_some_and(|v| v == "on");
+    let autoplay = setting(&text, "autoplay").is_none_or(|v| v != "off");
     let _ = SAVED.set(saved);
     let _ = BACKDROP.set(backdrop);
     let _ = PILL.set(pill.map(fit_pill));
@@ -60,7 +61,7 @@ pub fn start(
     let _ = ICON.set(art::resize(icon, width, height));
     SCREEN.store(screen, Ordering::Release);
     VIDEO.store(video, Ordering::Release);
-    *lock() = Some(App::new(query, background));
+    *lock() = Some(App::new(query, background, autoplay));
 }
 
 fn lock() -> std::sync::MutexGuard<'static, Option<App>> {
@@ -143,8 +144,12 @@ fn save(app: &App) {
     let Some(path) = SAVED.get() else {
         return;
     };
-    let switch = if app.background { "on" } else { "off" };
-    let text = format!("background = {switch}\n");
+    let on = |on: bool| if on { "on" } else { "off" };
+    let text = format!(
+        "background = {}\nautoplay = {}\n",
+        on(app.background),
+        on(app.autoplay)
+    );
     let _ = std::fs::write(path, text);
 }
 
@@ -168,6 +173,9 @@ fn redraw(session: &Host, app: &App) {
         &home::points(),
         home::NEEDED,
     );
+    // The title shows under the search box, but not over a video turned to fill the screen.
+    let title = app.title.as_deref().filter(|_| !app.turned);
+    crate::marquee::show(session, title);
 }
 
 /// PengTube opened: its screen shows as it was left, the first time with a search under way, and
@@ -240,6 +248,7 @@ pub fn closed(session: &Host) {
     session
         .screens()
         .paint(SCREEN.load(Ordering::Acquire), 0, (0, 0, 1, 1), &[]);
+    crate::marquee::show(session, None);
 }
 
 /// Presses of the arrows, accept and back while PengTube is open, as `nav` bits. Whether
@@ -318,7 +327,7 @@ fn act(app: &mut App, press: impl FnOnce(&mut App) -> Action) -> bool {
                 player.turned.store(app.turned, Ordering::Release);
             }
         }
-        Action::Background(_) => save(app),
+        Action::Background(_) | Action::Autoplay(_) => save(app),
         Action::Penguins => {
             app.query = random_penguins(&app.query).to_string();
             search(app, app.query.clone());

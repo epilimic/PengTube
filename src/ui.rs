@@ -1,5 +1,6 @@
-//! PengTube's screen while it is open: its name pill at the top, a search box, a switch for
-//! playing on once PengTube is closed, the video playing, and a feed of what the search found.
+//! PengTube's screen while it is open: its name pill at the top, switches for playing on once
+//! PengTube is closed and for playing the next video, a search box, the title of the video
+//! playing, the video, and a feed of what the search found.
 //! The arrows move the highlight, accept chooses, and the keyboard types into the search box.
 
 use std::time::{Duration, Instant};
@@ -17,29 +18,39 @@ const HEADER: Rect = Rect {
     width: 492.0,
     height: 52.0,
 };
+/// The switches, side by side under the name pill: play on once closed, and play the next.
+const BACKGROUND_SWITCH: Rect = Rect {
+    x: 16.0,
+    y: 66.0,
+    width: 234.0,
+    height: 30.0,
+};
+const AUTOPLAY_SWITCH: Rect = Rect {
+    x: 262.0,
+    y: 66.0,
+    width: 234.0,
+    height: 30.0,
+};
 const SEARCH: Rect = Rect {
     x: 16.0,
-    y: 70.0,
+    y: 100.0,
     width: 480.0,
-    height: 52.0,
+    height: 46.0,
 };
 /// The penguin button, at the search box's left: PengTube's icon, round on the phone.
 pub const BUTTON: Rect = Rect {
     x: 24.0,
-    y: 74.0,
-    width: 44.0 * draw::SQUEEZE,
-    height: 44.0,
+    y: 102.0,
+    width: 42.0 * draw::SQUEEZE,
+    height: 42.0,
 };
-const SWITCH: Rect = Rect {
-    x: 16.0,
-    y: 130.0,
-    width: 480.0,
-    height: 34.0,
-};
-/// The video, under the switch, 16:9 as the phone shows it.
+/// Where the title of the video playing shows, under the search box, as `(x, y, width,
+/// height)`. It cannot be selected.
+pub const TITLE: (u32, u32, u32, u32) = (16, 148, 480, 22);
+/// The video, under the title, 16:9 as the phone shows it.
 pub const VIDEO: (u32, u32) = (512, 326);
 pub const VIDEO_AT: (u32, u32) = (0, 172);
-/// The feed starts under the switch, or under the video while one plays.
+/// The feed starts under the title, or under the video while one plays.
 const FEED_TOP: f32 = 172.0;
 const ROW: f32 = 124.0;
 /// A thumbnail's size on the screen: 16:9 as the phone shows it.
@@ -80,14 +91,17 @@ pub enum Action {
     Turn,
     /// Whether to play on once PengTube is closed, switched.
     Background(bool),
+    /// Whether the next video plays when one ends, switched.
+    Autoplay(bool),
 }
 
-/// Where the highlight can be: the penguin button and the search box side by side, the switch,
-/// or a row of the feed.
-const PENGUIN_SPOT: usize = 0;
-const SEARCH_SPOT: usize = 1;
-const SWITCH_SPOT: usize = 2;
-const FIRST_ROW: usize = 3;
+/// Where the highlight can be: the two switches side by side, the penguin button and the search
+/// box side by side, or a row of the feed.
+const BACKGROUND_SPOT: usize = 0;
+const AUTOPLAY_SPOT: usize = 1;
+const PENGUIN_SPOT: usize = 2;
+const SEARCH_SPOT: usize = 3;
+const FIRST_ROW: usize = 4;
 
 pub struct App {
     pub query: String,
@@ -99,16 +113,18 @@ pub struct App {
     pub entries: Vec<Entry>,
     /// Shown in the feed's place: that a search is under way, or found nothing.
     pub note: Option<String>,
-    /// The id of the video playing, or paused.
+    /// The id and title of the video playing, or paused.
     pub playing: Option<String>,
+    pub title: Option<String>,
     pub paused: bool,
     /// Whether the video is turned to fill the screen.
     pub turned: bool,
     pub background: bool,
+    pub autoplay: bool,
 }
 
 impl App {
-    pub fn new(query: String, background: bool) -> App {
+    pub fn new(query: String, background: bool, autoplay: bool) -> App {
         App {
             query,
             typing: None,
@@ -117,9 +133,11 @@ impl App {
             entries: Vec::new(),
             note: None,
             playing: None,
+            title: None,
             paused: false,
             turned: false,
             background,
+            autoplay,
         }
     }
 
@@ -168,15 +186,17 @@ impl App {
 
     /// The video at the feed's `index` plays.
     pub fn play(&mut self, index: usize) {
-        self.playing = self.entries.get(index).map(|e| e.id.clone());
+        let entry = self.entries.get(index);
+        self.playing = entry.map(|e| e.id.clone());
+        self.title = entry.map(|e| e.title.clone());
         self.paused = false;
         self.follow();
     }
 
-    /// The feed's video after `id`, to play when `id` ends: none unless `id` is the one playing
-    /// and is still in the feed.
+    /// The feed's video after `id`, to play when `id` ends: none unless autoplay is on, `id` is
+    /// the one playing and is still in the feed.
     pub fn after(&self, id: &str) -> Option<usize> {
-        if self.playing.as_deref() != Some(id) {
+        if !self.autoplay || self.playing.as_deref() != Some(id) {
             return None;
         }
         let at = self.entries.iter().position(|e| e.id == id)?;
@@ -224,11 +244,18 @@ impl App {
         }
         let last = FIRST_ROW + self.entries.len();
         match press {
-            nav::UP if self.spot == SWITCH_SPOT => self.spot = SEARCH_SPOT,
-            nav::UP if self.spot > SWITCH_SPOT => self.spot -= 1,
-            nav::DOWN if self.spot < SWITCH_SPOT => self.spot = SWITCH_SPOT,
-            nav::DOWN if self.spot + 1 < last => self.spot += 1,
+            // Up goes to the switch above: the penguin button is under the first, the search box
+            // reaches under the second.
+            nav::UP if self.spot == PENGUIN_SPOT => self.spot = BACKGROUND_SPOT,
+            nav::UP if self.spot == SEARCH_SPOT => self.spot = AUTOPLAY_SPOT,
+            nav::UP if self.spot == FIRST_ROW => self.spot = SEARCH_SPOT,
+            nav::UP if self.spot > FIRST_ROW => self.spot -= 1,
+            nav::DOWN if self.spot < PENGUIN_SPOT => self.spot = SEARCH_SPOT,
+            nav::DOWN if self.spot < FIRST_ROW && FIRST_ROW < last => self.spot = FIRST_ROW,
+            nav::DOWN if self.spot >= FIRST_ROW && self.spot + 1 < last => self.spot += 1,
+            nav::LEFT if self.spot == AUTOPLAY_SPOT => self.spot = BACKGROUND_SPOT,
             nav::LEFT if self.spot == SEARCH_SPOT => self.spot = PENGUIN_SPOT,
+            nav::RIGHT if self.spot == BACKGROUND_SPOT => self.spot = AUTOPLAY_SPOT,
             nav::RIGHT if self.spot == PENGUIN_SPOT => self.spot = SEARCH_SPOT,
             nav::ACCEPT => {
                 return match self.spot {
@@ -237,9 +264,13 @@ impl App {
                         self.typing = Some(self.query.clone());
                         Action::Redraw
                     }
-                    SWITCH_SPOT => {
+                    BACKGROUND_SPOT => {
                         self.background = !self.background;
                         Action::Background(self.background)
+                    }
+                    AUTOPLAY_SPOT => {
+                        self.autoplay = !self.autoplay;
+                        Action::Autoplay(self.autoplay)
                     }
                     row => Action::Play(row - FIRST_ROW),
                 };
@@ -310,8 +341,8 @@ impl App {
                 draw::text(&mut canvas, draw::bold(), size, name, (x, 46.0), WHITE, all);
             }
         }
+        self.draw_switches(&mut canvas);
         self.draw_search(&mut canvas, icon);
-        self.draw_switch(&mut canvas);
         self.draw_feed(&mut canvas);
         canvas
     }
@@ -361,40 +392,18 @@ impl App {
         }
     }
 
-    fn draw_switch(&self, canvas: &mut Art) {
-        let all = (0, i64::from(SCREEN.1));
-        let size = 18.0;
-        let baseline = SWITCH.y + SWITCH.height / 2.0 + 6.0;
-        let words = "Keep playing when closed";
-        let at = (SWITCH.x + 16.0, baseline);
-        draw::text(canvas, draw::regular(), size, words, at, WHITE, all);
-        // The switch itself, at the right: red and to the right when on.
-        let track = Rect {
-            x: SWITCH.x + SWITCH.width - 70.0,
-            y: SWITCH.y + 7.0,
-            width: 52.0,
-            height: 20.0,
-        };
-        let on = self.background;
-        draw::fill(
-            canvas,
-            track,
-            10.0,
-            if on { RED } else { [90, 90, 90, 255] },
-        );
-        let knob = Rect {
-            x: if on {
-                track.x + track.width - 20.0
-            } else {
-                track.x + 2.0
-            },
-            y: track.y + 1.0,
-            width: 18.0,
-            height: 18.0,
-        };
-        draw::fill(canvas, knob, 9.0, WHITE);
-        if self.spot == SWITCH_SPOT {
-            draw::outline(canvas, SWITCH, SWITCH.height / 2.0, 2.5, WHITE);
+    fn draw_switches(&self, canvas: &mut Art) {
+        let spots = [
+            (
+                BACKGROUND_SWITCH,
+                "Play in BG",
+                self.background,
+                BACKGROUND_SPOT,
+            ),
+            (AUTOPLAY_SWITCH, "Autoplay", self.autoplay, AUTOPLAY_SPOT),
+        ];
+        for (rect, words, on, spot) in spots {
+            draw_switch(canvas, rect, words, on, self.spot == spot);
         }
     }
 
@@ -478,6 +487,39 @@ impl App {
                 draw::outline(canvas, rect, 12.0, 3.0, WHITE);
             }
         }
+    }
+}
+
+/// A switch in `rect`: its words, then the switch itself beside them, red and to the right when
+/// `on`, both centred, and outlined when `selected`.
+fn draw_switch(canvas: &mut Art, rect: Rect, words: &str, on: bool, selected: bool) {
+    let all = (0, i64::from(SCREEN.1));
+    let size = 18.0;
+    let (wide, gap, track_width) = (draw::width(draw::regular(), size, words), 12.0, 46.0);
+    let left = rect.x + (rect.width - wide - gap - track_width) / 2.0;
+    let at = (left, rect.y + rect.height / 2.0 + 6.0);
+    draw::text(canvas, draw::regular(), size, words, at, WHITE, all);
+    let track = Rect {
+        x: left + wide + gap,
+        y: rect.y + (rect.height - 20.0) / 2.0,
+        width: track_width,
+        height: 20.0,
+    };
+    let colour = if on { RED } else { [90, 90, 90, 255] };
+    draw::fill(canvas, track, 10.0, colour);
+    let knob = Rect {
+        x: if on {
+            track.x + track.width - 20.0
+        } else {
+            track.x + 2.0
+        },
+        y: track.y + 1.0,
+        width: 18.0,
+        height: 18.0,
+    };
+    draw::fill(canvas, knob, 9.0, WHITE);
+    if selected {
+        draw::outline(canvas, rect, rect.height / 2.0, 2.5, WHITE);
     }
 }
 
@@ -578,26 +620,24 @@ mod tests {
     }
 
     fn app_with(rows: usize) -> App {
-        let mut app = App::new("penguins".into(), false);
+        let mut app = App::new("penguins".into(), false, true);
         app.found((0..rows).map(|n| entry(&n.to_string())).collect());
         app
     }
 
     #[test]
-    fn the_highlight_moves_through_the_search_box_the_switch_and_the_feed() {
+    fn the_highlight_moves_through_the_switches_the_search_box_and_the_feed() {
+        let (bg, auto) = (BACKGROUND_SPOT, AUTOPLAY_SPOT);
         let cases = [
-            (
-                "down from the search box",
-                SEARCH_SPOT,
-                nav::DOWN,
-                SWITCH_SPOT,
-            ),
-            (
-                "down from the penguin button",
-                PENGUIN_SPOT,
-                nav::DOWN,
-                SWITCH_SPOT,
-            ),
+            ("right to autoplay", bg, nav::RIGHT, auto),
+            ("left back to play in BG", auto, nav::LEFT, bg),
+            ("not past play in BG", bg, nav::LEFT, bg),
+            ("not past autoplay", auto, nav::RIGHT, auto),
+            ("nothing above the switches", auto, nav::UP, auto),
+            ("down from play in BG", bg, nav::DOWN, SEARCH_SPOT),
+            ("down from autoplay", auto, nav::DOWN, SEARCH_SPOT),
+            ("up from the penguin button", PENGUIN_SPOT, nav::UP, bg),
+            ("up from the search box", SEARCH_SPOT, nav::UP, auto),
             (
                 "left to the penguin button",
                 SEARCH_SPOT,
@@ -611,24 +651,17 @@ mod tests {
                 SEARCH_SPOT,
             ),
             (
-                "up from the switch to the search box",
-                SWITCH_SPOT,
-                nav::UP,
+                "down from the search box",
                 SEARCH_SPOT,
+                nav::DOWN,
+                FIRST_ROW,
             ),
             (
-                "not above the penguin button",
+                "down from the penguin button",
                 PENGUIN_SPOT,
-                nav::UP,
-                PENGUIN_SPOT,
+                nav::DOWN,
+                FIRST_ROW,
             ),
-            (
-                "not above the search box",
-                SEARCH_SPOT,
-                nav::UP,
-                SEARCH_SPOT,
-            ),
-            ("down onto the feed", SWITCH_SPOT, nav::DOWN, FIRST_ROW),
             ("down the feed", FIRST_ROW, nav::DOWN, FIRST_ROW + 1),
             (
                 "not past the last row",
@@ -636,7 +669,8 @@ mod tests {
                 nav::DOWN,
                 FIRST_ROW + 4,
             ),
-            ("up to the switch", FIRST_ROW, nav::UP, SWITCH_SPOT),
+            ("up to the search box", FIRST_ROW, nav::UP, SEARCH_SPOT),
+            ("up the feed", FIRST_ROW + 2, nav::UP, FIRST_ROW + 1),
             (
                 "sideways does nothing in the feed",
                 FIRST_ROW,
@@ -650,13 +684,22 @@ mod tests {
             app.press(press);
             assert_eq!(app.spot, want, "{name}");
         }
+        let mut empty = app_with(0);
+        empty.spot = SEARCH_SPOT;
+        empty.press(nav::DOWN);
+        assert_eq!(empty.spot, SEARCH_SPOT, "no feed to go down to");
     }
 
     #[test]
     fn accept_does_what_the_highlight_is_on() {
         let cases = [
             ("a row plays", FIRST_ROW + 2, Action::Play(2)),
-            ("the switch switches", SWITCH_SPOT, Action::Background(true)),
+            (
+                "play in BG switches",
+                BACKGROUND_SPOT,
+                Action::Background(true),
+            ),
+            ("autoplay switches", AUTOPLAY_SPOT, Action::Autoplay(false)),
             ("the search box takes typing", SEARCH_SPOT, Action::Redraw),
             (
                 "the penguin button searches",
@@ -705,6 +748,10 @@ mod tests {
         app.play(2);
         app.found(vec![entry("7"), entry("8")]);
         assert_eq!(app.after("2"), None, "not once the feed changed");
+        let mut app = app_with(5);
+        app.play(2);
+        app.autoplay = false;
+        assert_eq!(app.after("2"), None, "not with autoplay off");
     }
 
     #[test]
@@ -720,7 +767,7 @@ mod tests {
         for _ in 0..40 {
             app.press(nav::UP);
         }
-        assert_eq!((app.spot, app.top), (SEARCH_SPOT, 0), "back at the top");
+        assert_eq!((app.spot, app.top), (AUTOPLAY_SPOT, 0), "back at the top");
     }
 
     #[test]
