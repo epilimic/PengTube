@@ -149,31 +149,20 @@ pub fn icon_rect(width: u32, height: u32) -> (u32, u32, u32, u32) {
     (x, y, width, height)
 }
 
-/// `art` with the white ring around it, on a canvas grown to hold the ring: PengTube's icon while
-/// it is selected.
-pub fn ringed(art: &Art) -> Art {
-    let margin = (RING_GAP + RING_WIDTH + 1.0).ceil() as u32;
-    let (width, height) = (art.width + 2 * margin, art.height + 2 * margin);
-    let (a, b) = (
-        ICON_RADII.0 + RING_GAP + RING_WIDTH / 2.0,
-        ICON_RADII.1 + RING_GAP + RING_WIDTH / 2.0,
-    );
+/// The title's white ring around a selected icon, on a canvas just big enough for it.
+pub fn ring() -> Art {
+    let margin = (RING_GAP + RING_WIDTH + 1.0).ceil();
+    let width = (2.0 * (ICON_RADII.0 + margin)).ceil() as u32;
+    let height = (2.0 * (ICON_RADII.1 + margin)).ceil() as u32;
+    let (a, b) = ICON_RADII;
     let mut rgba = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height {
         for x in 0..width {
-            let inside = art.at(
-                i64::from(x) - i64::from(margin),
-                i64::from(y) - i64::from(margin),
-            );
-            if inside[3] > 0 {
-                rgba.extend_from_slice(&inside);
-                continue;
-            }
             let (dx, dy) = (
                 x as f32 + 0.5 - width as f32 / 2.0,
                 y as f32 + 0.5 - height as f32 / 2.0,
             );
-            let off = beyond((dx, dy), (a, b));
+            let off = beyond((dx, dy), (a, b)) - RING_GAP - RING_WIDTH / 2.0;
             let cover = (RING_WIDTH / 2.0 - off.abs() + 0.5).clamp(0.0, 1.0);
             let [r, g, b] = RING;
             rgba.extend_from_slice(&[r, g, b, (cover * 255.0).round() as u8]);
@@ -450,7 +439,7 @@ mod tests {
             height: 85,
             rgba: [1, 2, 3, 255].repeat(75 * 85),
         };
-        let ringed = ringed(&art);
+        let ringed = crate::art::over(&art, &ring());
         let (cx, cy) = (i64::from(ringed.width / 2), i64::from(ringed.height / 2));
         let ring = (RING_GAP + RING_WIDTH / 2.0) as i64;
         let [r, g, b] = RING;
@@ -466,8 +455,8 @@ mod tests {
                 (cx + 37 + ring, cy),
                 [r, g, b, 255],
             ),
-            ("in the gap", (cx, cy - 42 - 2), [r, g, b, 0]),
-            ("the corner", (0, 0), [r, g, b, 0]),
+            ("in the gap", (cx, cy - 42 - 2), [0, 0, 0, 0]),
+            ("the corner", (0, 0), [0, 0, 0, 0]),
         ];
         for (name, (x, y), want) in cases {
             assert_eq!(ringed.at(x, y), want, "{name}");

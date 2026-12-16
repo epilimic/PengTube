@@ -12,12 +12,16 @@ cargo build --release
 
 The mod is `target/release/libpengtube.so`. Copy it into your PengVIn Mods folder and turn it on in the Mods page.
 
-## Your own icon
+## Your own icon and ring
 
 Put a PNG next to the mod with the same name: `libpengtube.png` beside `libpengtube.so`. It is
 fitted to 75×85 pixels, the size of the title's own icons, and blended over the home screen by its
 transparency. The phone's screen is stretched sideways in the game, so a picture drawn at 75×85
 looks a little tall in an editor but round on the phone.
+
+`libpengtube-ring.png` replaces the ring shown around the icon while it is selected. It is used at
+its own size, centred on the icon, under it; 91×101 holds a ring like the title's: 88×98 outside,
+83×93 inside.
 
 ## Later
 

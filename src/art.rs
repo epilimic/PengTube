@@ -53,7 +53,7 @@ pub fn built_in() -> Art {
     }
 }
 
-/// Reads a PNG and shrinks or grows it to [`SIZE`].
+/// Reads a PNG at its own size.
 pub fn load(path: &Path) -> Result<Art, String> {
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
@@ -82,12 +82,41 @@ pub fn load(path: &Path) -> Result<Art, String> {
             .collect(),
         other => return Err(format!("unexpected colour type {other:?}")),
     };
-    let source = Art {
+    Ok(Art {
         width: frame.width,
         height: frame.height,
         rgba,
+    })
+}
+
+/// `top` laid over `bottom` by its alpha, both centred on a canvas that holds them both.
+pub fn over(top: &Art, bottom: &Art) -> Art {
+    let (width, height) = (top.width.max(bottom.width), top.height.max(bottom.height));
+    let offset = |art: &Art| {
+        (
+            i64::from((width - art.width) / 2),
+            i64::from((height - art.height) / 2),
+        )
     };
-    Ok(resize(&source, SIZE.0, SIZE.1))
+    let ((tx, ty), (bx, by)) = (offset(top), offset(bottom));
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..i64::from(height) {
+        for x in 0..i64::from(width) {
+            let [tr, tg, tb, ta] = top.at(x - tx, y - ty).map(u32::from);
+            let [br, bg, bb, ba] = bottom.at(x - bx, y - by).map(u32::from);
+            // Alpha is not premultiplied: weigh each colour by how much of it shows.
+            let below = ba * (255 - ta) / 255;
+            let alpha = ta + below;
+            let colour =
+                |t: u32, b: u32| (t * ta + b * below).checked_div(alpha).unwrap_or(0) as u8;
+            rgba.extend_from_slice(&[colour(tr, br), colour(tg, bg), colour(tb, bb), alpha as u8]);
+        }
+    }
+    Art {
+        width,
+        height,
+        rgba,
+    }
 }
 
 /// `source` at `width` x `height`: each pixel the average of the source pixels it covers (or the
@@ -157,6 +186,47 @@ mod tests {
         ];
         for (name, pixels, want) in cases {
             assert_eq!(resize(&art(2, 2, &pixels), 1, 1).rgba, want, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_picture_over_another_shows_through_where_it_is_clear() {
+        let (red, blue, clear) = ([255, 0, 0, 255], [0, 0, 255, 255], [0, 0, 0, 0]);
+        let top = art(1, 1, &[[0, 255, 0, 128]]);
+        let cases = [
+            (
+                "opaque over opaque",
+                art(1, 1, &[red]),
+                art(1, 1, &[blue]),
+                vec![red],
+            ),
+            (
+                "clear over opaque",
+                art(1, 1, &[clear]),
+                art(1, 1, &[blue]),
+                vec![blue],
+            ),
+            (
+                "half over opaque",
+                top,
+                art(1, 1, &[red]),
+                vec![[127, 128, 0, 255]],
+            ),
+            (
+                "small over large",
+                art(1, 1, &[red]),
+                art(3, 1, &[blue; 3]),
+                vec![blue, red, blue],
+            ),
+            (
+                "large over small",
+                art(3, 1, &[clear, red, clear]),
+                art(1, 1, &[blue]),
+                vec![clear, red, clear],
+            ),
+        ];
+        for (name, top, bottom, want) in cases {
+            assert_eq!(over(&top, &bottom).rgba, want.concat(), "{name}");
         }
     }
 

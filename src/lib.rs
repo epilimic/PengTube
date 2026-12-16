@@ -93,10 +93,17 @@ pub unsafe extern "C" fn pengvin_mod_v2(
     let _ = SESSION.set(Shared(*session));
     // SAFETY: PengVIn passes a nul-terminated path, or null.
     let ini = (!ini.is_null()).then(|| unsafe { CStr::from_ptr(ini) });
-    let art = load_art(
-        session,
-        ini.map(|p| PathBuf::from(p.to_string_lossy().as_ref())),
-    );
+    let ini = ini.map(|p| PathBuf::from(p.to_string_lossy().as_ref()));
+    let beside = |suffix: &str| {
+        ini.as_ref().map(|ini| {
+            let stem = ini.file_stem().unwrap_or_default().to_string_lossy();
+            ini.with_file_name(format!("{stem}{suffix}.png"))
+        })
+    };
+    let icon_art = load_art(session, beside(""), "icon").map_or_else(art::built_in, |icon| {
+        art::resize(&icon, art::SIZE.0, art::SIZE.1)
+    });
+    let ring_art = load_art(session, beside("-ring"), "ring").unwrap_or_else(home::ring);
     let (width, height) = home::SCREEN;
     let (read_x, read_y, read_width, read_height) = home::READ;
     let watcher = |read: bool| ScreenWatcher {
@@ -122,8 +129,8 @@ pub unsafe extern "C" fn pengvin_mod_v2(
     };
     WATCHER.store(icon, Ordering::Release);
     COVER.store(cover, Ordering::Release);
-    let ringed = home::ringed(&art);
-    let _ = ART.set((art, ringed));
+    let ringed = art::over(&icon_art, &ring_art);
+    let _ = ART.set((icon_art, ringed));
     if !paint_icon(session, false) {
         session
             .host
@@ -141,24 +148,23 @@ pub unsafe extern "C" fn pengvin_mod_v2(
     true
 }
 
-/// The icon's picture: `<mod>.png` beside the mod's ini, `<mod>.ini`, when there is one.
-fn load_art(session: &Session, ini: Option<PathBuf>) -> art::Art {
-    let Some(path) = ini.map(|p| p.with_extension("png")).filter(|p| p.exists()) else {
-        return art::built_in();
-    };
+/// A picture the player put beside the mod, such as `<mod>.png` for the icon; `None` when there
+/// is none or it cannot be read, and the built-in one is used.
+fn load_art(session: &Session, path: Option<PathBuf>, what: &str) -> Option<art::Art> {
+    let path = path.filter(|p| p.exists())?;
     match art::load(&path) {
         Ok(art) => {
             session
                 .host
-                .log(&format!("PengTube: the icon is {}", path.display()));
-            art
+                .log(&format!("PengTube: the {what} is {}", path.display()));
+            Some(art)
         }
         Err(e) => {
             session.host.log(&format!(
-                "PengTube: {} is not a picture PengTube can read ({e}), using the built-in icon",
+                "PengTube: {} is not a picture PengTube can read ({e}), using the built-in {what}",
                 path.display()
             ));
-            art::built_in()
+            None
         }
     }
 }
