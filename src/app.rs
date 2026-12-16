@@ -108,17 +108,17 @@ impl Deck {
 
     fn next(&mut self, not: &str) -> &'static str {
         if self.left.is_empty() {
-            self.left = ui::PENGUINS.to_vec();
+            self.left = ui::penguins();
             for i in (1..self.left.len()).rev() {
                 let j = (self.random() % (i as u64 + 1)) as usize;
                 self.left.swap(i, j);
             }
         }
-        let last = self.left.len() - 1;
-        if self.left[last] == not && last > 0 {
+        let last = self.left.len().saturating_sub(1);
+        if last > 0 && self.left[last] == not {
             self.left.swap(last, 0);
         }
-        self.left.pop().unwrap_or(ui::PENGUINS[0])
+        self.left.pop().unwrap_or("penguins")
     }
 
     /// xorshift64
@@ -369,10 +369,11 @@ mod tests {
     #[test]
     fn the_penguin_button_shows_every_search_once_before_any_again() {
         let mut deck = Deck::new(7);
-        let mut last = ui::PENGUINS[3];
+        let penguins = ui::penguins();
+        let mut last = penguins[3];
         for round in 0..4 {
             let mut seen = std::collections::HashSet::new();
-            for _ in 0..ui::PENGUINS.len() {
+            for _ in 0..penguins.len() {
                 let next = deck.next(last);
                 assert_ne!(next, last, "round {round}: the search already shown");
                 assert!(seen.insert(next), "round {round}: {next} came twice");
