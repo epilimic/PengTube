@@ -2,6 +2,8 @@
 //! playing on once PengTube is closed, the video playing, and a feed of what the search found.
 //! The arrows move the highlight, accept chooses, and the keyboard types into the search box.
 
+use std::time::{Duration, Instant};
+
 use crate::art::Art;
 use crate::draw::{self, Rect};
 use crate::nav;
@@ -421,6 +423,39 @@ pub fn typed(vk: u8, shift: bool) -> Option<char> {
     Some(c)
 }
 
+/// A key held in the search box types again after [`REPEAT_AFTER`], then every [`REPEAT_EVERY`],
+/// as keyboards do.
+pub const REPEAT_AFTER: Duration = Duration::from_millis(450);
+pub const REPEAT_EVERY: Duration = Duration::from_millis(35);
+
+/// The key last pressed that types or deletes, while it is held.
+#[derive(Default)]
+pub struct Repeat {
+    key: Option<(u8, Instant)>,
+}
+
+impl Repeat {
+    /// One poll at `now`, with the keys just pressed and all those held: the key to type again,
+    /// if it is time.
+    pub fn poll(&mut self, pressed: &[u8], held: &[u8], now: Instant) -> Option<u8> {
+        let repeats = |vk: u8| vk == VK_BACKSPACE || typed(vk, false).is_some();
+        if let Some(&vk) = pressed.iter().rev().find(|&&vk| repeats(vk)) {
+            self.key = Some((vk, now + REPEAT_AFTER));
+            return None;
+        }
+        let (vk, next) = self.key?;
+        if !held.contains(&vk) {
+            self.key = None;
+            return None;
+        }
+        if now < next {
+            return None;
+        }
+        self.key = Some((vk, now + REPEAT_EVERY));
+        Some(vk)
+    }
+}
+
 /// Searches for penguins, one picked at random the first time PengTube opens.
 pub const PENGUINS: [&str; 100] = [
     "penguin videos",
@@ -671,6 +706,40 @@ mod tests {
             assert_eq!(typed(vk, shift), Some(want), "{vk:#x} shift {shift}");
         }
         assert_eq!(typed(0x70, false), None, "F1 types nothing");
+    }
+
+    #[test]
+    fn a_held_key_types_again_after_a_moment_and_then_often() {
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let a = 0x41;
+        let mut repeat = Repeat::default();
+        // (time, just pressed, held, typed again)
+        let steps: [(u64, &[u8], &[u8], Option<u8>); 7] = [
+            (0, &[a], &[a], None),
+            (300, &[], &[a], None),
+            (450, &[], &[a], Some(a)),
+            (460, &[], &[a], None),
+            (485, &[], &[a], Some(a)),
+            (500, &[VK_BACKSPACE], &[a, VK_BACKSPACE], None),
+            (950, &[], &[a, VK_BACKSPACE], Some(VK_BACKSPACE)),
+        ];
+        for (n, (at, pressed, held, want)) in steps.into_iter().enumerate() {
+            assert_eq!(repeat.poll(pressed, held, ms(at)), want, "step {n}");
+        }
+        assert_eq!(
+            repeat.poll(&[], &[a], ms(2000)),
+            None,
+            "let go of, it stops"
+        );
+        assert_eq!(repeat.poll(&[], &[a], ms(3000)), None, "and stays stopped");
+        let mut enter = Repeat::default();
+        enter.poll(&[VK_ENTER], &[VK_ENTER], ms(0));
+        assert_eq!(
+            enter.poll(&[], &[VK_ENTER], ms(1000)),
+            None,
+            "enter does not repeat"
+        );
     }
 
     #[test]

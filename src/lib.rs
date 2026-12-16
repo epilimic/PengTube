@@ -384,6 +384,9 @@ fn poll(source: usize, down: u8) -> u8 {
         // goes there behind the cover as soon as PengTube's icon is selected.
         nav::Moved::In => steer_to(&mut phone, source, 0),
         nav::Moved::Out(0) => left_home(&mut phone),
+        // Should the title's selection have moved off the first icon all the same, it goes back
+        // behind the cover before the cover lifts.
+        nav::Moved::Out(_) if phone.steer.is_none() => steer_to(&mut phone, source, 0),
         _ => {}
     }
     show(session, &mut phone);
@@ -525,6 +528,16 @@ unsafe extern "C" fn on_keys(held: *const u8, len: usize) {
     before.clear();
     before.extend_from_slice(held);
     drop(before);
+    static REPEAT: Mutex<Option<ui::Repeat>> = Mutex::new(None);
+    let again = REPEAT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(ui::Repeat::default)
+        .poll(&pressed, held, std::time::Instant::now());
+    let mut pressed = pressed;
+    if let Some(vk) = again.filter(|_| typing) {
+        pressed.push(vk);
+    }
     if pressed.is_empty() || !app::SHOWN.load(Ordering::Acquire) {
         return;
     }
