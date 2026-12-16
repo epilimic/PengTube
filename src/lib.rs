@@ -55,6 +55,21 @@ struct Phone {
     steer: Option<steer::Steer>,
     /// The video playing while PengTube is open.
     player: Option<player::Player>,
+    /// When the phone's screen was last read: it stops being drawn when the phone is put away.
+    seen: Option<std::time::Instant>,
+}
+
+/// How long the phone's screen can go unread before PengTube takes it as put away.
+const UNSEEN: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The home screen went: the selection is the title's again, PengTube closes, and it stops moving
+/// the title's selection.
+fn left_home(phone: &mut Phone) {
+    phone.home = false;
+    phone.nav.leave();
+    phone.steer = None;
+    PAD_PRESSED.store(0, Ordering::Release);
+    STEERING.store(0, Ordering::Release);
 }
 
 static PHONE: Mutex<Phone> = Mutex::new(Phone {
@@ -66,6 +81,7 @@ static PHONE: Mutex<Phone> = Mutex::new(Phone {
     covered: None,
     steer: None,
     player: None,
+    seen: None,
 });
 
 /// The pad buttons PengTube is pressing for the player, and whether it is steering at all: while
@@ -344,8 +360,9 @@ unsafe extern "C" fn on_read(_user: usize, _screen: u64, rgba: *const u8, len: u
     let read = unsafe { std::slice::from_raw_parts(rgba, len) };
     let mut phone = PHONE.lock().unwrap_or_else(|e| e.into_inner());
     phone.home = home::is_home(read);
+    phone.seen = Some(std::time::Instant::now());
     if !phone.home {
-        phone.nav.ours = false;
+        left_home(&mut phone);
     } else {
         // A press can select PengTube's icon before a read shows where the title's selection
         // went, so reads go on correcting it; while PengTube's icon is selected or the selection
@@ -389,11 +406,7 @@ fn poll(source: usize, down: u8) -> u8 {
         // Up from PengTube's icon lands on the last row's first icon, so the title's selection
         // goes there behind the cover as soon as PengTube's icon is selected.
         nav::Moved::In => steer_to(&mut phone, source, 0),
-        nav::Moved::Out(0) => {
-            phone.steer = None;
-            PAD_PRESSED.store(0, Ordering::Release);
-            STEERING.store(0, Ordering::Release);
-        }
+        nav::Moved::Out(0) => left_home(&mut phone),
         _ => {}
     }
     show(session, &mut phone);
@@ -421,14 +434,15 @@ const PAD_BUTTONS: [(u32, u8); 6] = [
     (0x4, nav::ACCEPT),
     (0x8, nav::BACK),
 ];
-/// The keyboard's keys: the arrows and Enter.
-const KEYS: [(u8, u8); 6] = [
+/// The keyboard's keys: the arrows, Enter, and Backspace or Esc for back.
+const KEYS: [(u8, u8); 7] = [
     (0x26, nav::UP),
     (0x28, nav::DOWN),
     (0x25, nav::LEFT),
     (0x27, nav::RIGHT),
     (0x0d, nav::ACCEPT),
     (0x08, nav::BACK),
+    (0x1b, nav::BACK),
 ];
 
 /// The pad's left and right, which are PengTube's own presses while it steers.
@@ -440,6 +454,15 @@ extern "C" fn on_tick(_frame: u32, _elapsed: f64, _player: bool) {
         return;
     };
     let mut phone = PHONE.lock().unwrap_or_else(|e| e.into_inner());
+    let unseen = phone.seen.is_none_or(|seen| seen.elapsed() > UNSEEN);
+    if phone.home && unseen {
+        session
+            .host
+            .log("PengTube: the phone's screen is no longer drawn");
+        left_home(&mut phone);
+        show(session, &mut phone);
+        open_or_close(session, &mut phone);
+    }
     let column = phone
         .title
         .filter(|&(row, _)| row == LAST.0)

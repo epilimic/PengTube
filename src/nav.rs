@@ -52,6 +52,15 @@ impl Nav {
         }
     }
 
+    /// The home screen went: PengTube's icon is no longer selected and PengTube closes. Whether
+    /// either was.
+    pub fn leave(&mut self) -> bool {
+        let was = self.ours || self.open;
+        self.ours = false;
+        self.open = false;
+        was
+    }
+
     /// One poll of `source` with `down` held. `title` is the title's selection as `(row, column)`
     /// and `last` its last icon; `home` whether the home screen shows. Returns the presses to hide
     /// from the title, and what changed.
@@ -64,9 +73,7 @@ impl Nav {
         home: bool,
     ) -> (u8, Moved) {
         let mut moved = Moved::No;
-        if !home && self.ours {
-            self.ours = false;
-            self.open = false;
+        if !home && self.leave() {
             moved = Moved::Out(0);
         }
         let s = &mut self.sources[source];
@@ -299,6 +306,29 @@ mod tests {
             (0, Moved::No),
             "no way in off the home screen"
         );
+    }
+
+    #[test]
+    fn once_the_home_screen_went_no_press_stays_pengtube_s() {
+        let cases = [
+            ("up", UP),
+            ("down", DOWN),
+            ("left", LEFT),
+            ("accept", ACCEPT),
+        ];
+        for (name, press) in cases {
+            let mut nav = Nav::new();
+            nav.ours = true;
+            nav.open = true;
+            assert!(nav.leave(), "{name}: PengTube was open");
+            assert_eq!(
+                tap(&mut nav, press, Some((0, 0))),
+                (0, Moved::No),
+                "{name}: the title's again"
+            );
+            assert!(!nav.open, "{name}: closed");
+        }
+        assert!(!Nav::new().leave(), "nothing to leave");
     }
 
     #[test]

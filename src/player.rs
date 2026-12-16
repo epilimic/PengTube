@@ -96,18 +96,53 @@ fn play(
         format!("ytsearch1:{what}")
     };
     session.host.log(&format!("PengTube: looking up {target}"));
-    let found = Command::new("yt-dlp")
+    let began = Instant::now();
+    let mut finder = Command::new("yt-dlp")
         .args(["--no-playlist", "-f", "18/b[height<=480]/b"])
         .args(["--print", "title", "--print", "urls"])
         .arg(&target)
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("yt-dlp: {e} (is yt-dlp installed?)"))?;
-    if !found.status.success() {
-        let why = String::from_utf8_lossy(&found.stderr);
-        return Err(format!("yt-dlp: {}", why.trim()));
+    let (mut found, err) = (finder.stdout.take(), finder.stderr.take());
+    // Kept with the others so that closing PengTube stops a slow lookup too.
+    children
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(finder);
+    let why = std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(mut err) = err {
+            let _ = err.read_to_string(&mut text);
+        }
+        text
+    });
+    let mut out = String::new();
+    if let Some(found) = found.as_mut() {
+        let _ = found.read_to_string(&mut out);
     }
-    let out = String::from_utf8_lossy(&found.stdout);
+    let why = why.join().unwrap_or_default();
+    let status = {
+        let mut all = children.lock().unwrap_or_else(|e| e.into_inner());
+        let finder = all.pop();
+        drop(all);
+        finder.and_then(|mut finder| finder.wait().ok())
+    };
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    for line in why.lines().filter(|l| !l.trim().is_empty()).take(10) {
+        session.host.log(&format!("PengTube: yt-dlp: {line}"));
+    }
+    session.host.log(&format!(
+        "PengTube: yt-dlp took {:.1} s",
+        began.elapsed().as_secs_f64()
+    ));
+    if !status.is_some_and(|s| s.success()) {
+        return Err("yt-dlp found nothing to play".into());
+    }
     let mut lines = out.lines();
     let title = lines.next().unwrap_or_default().to_string();
     let url = lines
