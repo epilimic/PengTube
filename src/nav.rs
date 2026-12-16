@@ -11,7 +11,12 @@ pub const LEFT: u8 = 4;
 pub const RIGHT: u8 = 8;
 pub const ACCEPT: u8 = 16;
 pub const BACK: u8 = 32;
+/// The player's own: pause, and turn the video to fill the screen. Only PengTube's while it is
+/// open.
+pub const PAUSE: u8 = 64;
+pub const TURN: u8 = 128;
 const ALL: u8 = UP | DOWN | LEFT | RIGHT | ACCEPT;
+const OPEN_ONLY: u8 = BACK | PAUSE | TURN;
 
 /// The pad and the keyboard each hold their own presses.
 pub const PAD: usize = 0;
@@ -80,7 +85,7 @@ impl Nav {
         let s = &mut self.sources[source];
         let pressed = down & !s.held;
         s.held = down;
-        for press in [UP, DOWN, LEFT, RIGHT, ACCEPT, BACK] {
+        for press in [UP, DOWN, LEFT, RIGHT, ACCEPT, BACK, PAUSE, TURN] {
             if pressed & press == 0 {
                 continue;
             }
@@ -90,7 +95,7 @@ impl Nav {
                     Moved::Pressed(all) => Moved::Pressed(all | press),
                     _ => Moved::Pressed(press),
                 };
-            } else if self.ours && press != BACK {
+            } else if self.ours && press & OPEN_ONLY == 0 {
                 s.hidden |= press;
                 if press == UP {
                     self.ours = false;
@@ -106,7 +111,7 @@ impl Nav {
             }
         }
         if self.open {
-            s.hidden |= down & (ALL | BACK);
+            s.hidden |= down & (ALL | OPEN_ONLY);
         } else if self.ours {
             s.hidden |= down & ALL;
         }
@@ -264,6 +269,8 @@ mod tests {
             ("left", LEFT),
             ("accept", ACCEPT),
             ("back", BACK),
+            ("pause", PAUSE),
+            ("turn", TURN),
         ];
         for (name, press) in cases {
             let mut nav = Nav::new();
@@ -282,13 +289,28 @@ mod tests {
             (UP | ACCEPT, Moved::Pressed(UP | ACCEPT)),
             "presses together come together"
         );
-        let mut nav = Nav::new();
-        nav.ours = true;
-        assert_eq!(
-            tap(&mut nav, BACK, Some(LAST)),
-            (0, Moved::No),
-            "back on the icon is the title's"
-        );
+        for (name, press) in [("back", BACK), ("pause", PAUSE), ("turn", TURN)] {
+            let mut nav = Nav::new();
+            nav.ours = true;
+            assert_eq!(
+                tap(&mut nav, press, Some(LAST)),
+                (0, Moved::No),
+                "{name} on the icon is the title's"
+            );
+        }
+    }
+
+    #[test]
+    fn a_press_held_as_pengtube_opens_becomes_its_own() {
+        for (name, press) in [("back", BACK), ("pause", PAUSE), ("turn", TURN)] {
+            let mut nav = Nav::new();
+            nav.ours = true;
+            let before = nav.poll(PAD, press, Some(LAST), LAST, true);
+            assert_eq!(before, (0, Moved::No), "{name}: the title's before");
+            nav.open = true;
+            let after = nav.poll(PAD, press, Some(LAST), LAST, true);
+            assert_eq!(after, (press, Moved::No), "{name}: PengTube's once open");
+        }
     }
 
     #[test]

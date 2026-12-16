@@ -413,13 +413,15 @@ fn steer_to(phone: &mut Phone, source: usize, column: u8) {
 }
 
 /// The pad's buttons as `nav` presses, and back.
-const PAD_BUTTONS: [(u32, u8); 6] = [
+const PAD_BUTTONS: [(u32, u8); 8] = [
     (0x40, nav::UP),
     (0x80, nav::DOWN),
     (0x100, nav::LEFT),
     (0x200, nav::RIGHT),
     (0x4, nav::ACCEPT),
     (0x8, nav::BACK),
+    (0x10, nav::PAUSE),
+    (0x20, nav::TURN),
 ];
 /// The keyboard's keys: the arrows, Enter, and Backspace or Esc for back.
 const KEYS: [(u8, u8); 7] = [

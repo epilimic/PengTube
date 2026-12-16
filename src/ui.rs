@@ -183,12 +183,33 @@ impl App {
         (at + 1 < self.entries.len()).then_some(at + 1)
     }
 
-    /// One press of the arrows, accept or back, as `nav` bits.
+    /// Pause or turn what plays, from the keyboard or the controller; `None` for any other press,
+    /// or with nothing playing.
+    fn control(&mut self, press: u8) -> Option<Action> {
+        self.playing.as_ref()?;
+        match press {
+            nav::PAUSE => {
+                self.paused = !self.paused;
+                Some(Action::Pause)
+            }
+            nav::TURN => {
+                self.turned = !self.turned;
+                Some(Action::Turn)
+            }
+            _ => None,
+        }
+    }
+
+    /// One press of the arrows, accept, back, pause or turn, as `nav` bits.
     pub fn press(&mut self, press: u8) -> Action {
         if self.typing.is_some() {
             return Action::None;
         }
-        // While the video fills the screen, back turns it back and nothing else moves.
+        if let Some(action) = self.control(press) {
+            return action;
+        }
+        // While the video fills the screen, back turns it back and nothing else moves; pause and
+        // turn came first.
         if self.turned {
             if press == nav::BACK {
                 self.turned = false;
@@ -229,17 +250,12 @@ impl App {
     /// fill the screen and back.
     pub fn key(&mut self, vk: u8, shift: bool) -> Action {
         let Some(typing) = self.typing.as_mut() else {
-            return match vk {
-                VK_SPACE if self.playing.is_some() => {
-                    self.paused = !self.paused;
-                    Action::Pause
-                }
-                VK_R if self.playing.is_some() => {
-                    self.turned = !self.turned;
-                    Action::Turn
-                }
-                _ => Action::None,
+            let press = match vk {
+                VK_SPACE => nav::PAUSE,
+                VK_R => nav::TURN,
+                _ => 0,
             };
+            return self.control(press).unwrap_or(Action::None);
         };
         match vk {
             VK_ENTER => {
@@ -814,6 +830,37 @@ mod tests {
             assert_eq!(app.press(press), want, "{name}");
             assert_eq!(app.turned, turned, "{name}: turned after");
             assert_eq!(app.spot, FIRST_ROW + 1, "{name}: the highlight stays");
+        }
+    }
+
+    #[test]
+    fn x_pauses_and_y_turns_on_the_controller_as_space_and_r_do() {
+        let cases = [
+            ("x pauses", false, nav::PAUSE, Action::Pause, (true, false)),
+            ("y turns", false, nav::TURN, Action::Turn, (false, true)),
+            (
+                "x pauses full screen",
+                true,
+                nav::PAUSE,
+                Action::Pause,
+                (true, true),
+            ),
+            (
+                "y turns back",
+                true,
+                nav::TURN,
+                Action::Turn,
+                (false, false),
+            ),
+        ];
+        for (name, turned, press, want, after) in cases {
+            let mut app = app_with(2);
+            app.turned = turned;
+            assert_eq!(app.press(press), Action::None, "{name}: nothing playing");
+            app.play(0);
+            app.turned = turned;
+            assert_eq!(app.press(press), want, "{name}");
+            assert_eq!((app.paused, app.turned), after, "{name}");
         }
     }
 

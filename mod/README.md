@@ -26,12 +26,12 @@ Enter to open it.
 | Up, Down | D-pad up, down | Move the highlight |
 | Left, Right | D-pad left, right | Move between the penguin icon and the search box |
 | Enter | A | Choose: type a search, search, or play a video |
-| Space | | Pause or play |
-| R | | Fill the screen with the video, and back |
+| Space | X | Pause or play |
+| R | Y | Fill the screen with the video, and back |
 | Esc, Backspace | B | Leave the full screen, keep the old search, or close PengTube |
 
 Typing a search needs a keyboard: Enter searches, Esc keeps the old one. While the video fills the
-screen, only R, Space and Esc work.
+screen, only R, Space and Esc (Y, X and B) work.
 
 ## Your own icon, ring and name pill
 
