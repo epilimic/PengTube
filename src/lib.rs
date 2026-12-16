@@ -7,6 +7,7 @@
 
 mod art;
 mod home;
+mod launch;
 mod nav;
 mod player;
 mod steer;
@@ -127,6 +128,12 @@ pub unsafe extern "C" fn pengvin_mod_v2(
         return false;
     }
     let _ = SESSION.set(Shared(*session));
+    // Before the title opens the GPU, or programs started later hang.
+    if let Err(e) = launch::start() {
+        session
+            .host
+            .log(&format!("PengTube: cannot play videos: {e}"));
+    }
     // SAFETY: PengVIn passes a nul-terminated path, or null.
     let ini = (!ini.is_null()).then(|| unsafe { CStr::from_ptr(ini) });
     let ini = ini.map(|p| PathBuf::from(p.to_string_lossy().as_ref()));

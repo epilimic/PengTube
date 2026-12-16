@@ -1,19 +1,17 @@
 //! Playing a video on the phone: `yt-dlp` finds the video's stream, one `ffmpeg` decodes its
 //! picture into frames PengTube paints on the phone's screen, and another decodes its sound into
-//! one of PengVIn's mod audio streams. The pictures follow the sound's clock.
-//!
-//! The title runs without network, and so does what it starts; the user's service manager runs
-//! these programs outside it when there is one.
+//! one of PengVIn's mod audio streams. The pictures follow the sound's clock. The programs start
+//! through [`crate::launch`].
 
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pengvin_mod::session::Session;
 
-use crate::home;
+use crate::{home, launch};
 
 /// Frames a second, and the picture's size on the phone's screen. The screen is shown stretched
 /// sideways, so a 16:9 picture is drawn taller than 9/16 of its width to look 16:9 on the phone.
@@ -26,29 +24,19 @@ const CHANNELS: u16 = 2;
 /// How much sound to keep queued ahead of what plays.
 const AHEAD: Duration = Duration::from_millis(300);
 
-/// A video playing, stopped when dropped.
+/// A video playing, stopped when dropped: its threads stop reading, and the programs end when
+/// they next write.
 pub struct Player {
     stop: Arc<AtomicBool>,
-    children: Arc<Mutex<Vec<Child>>>,
 }
 
 impl Drop for Player {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        for child in self
-            .children
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter_mut()
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
     }
 }
 
-/// The sound played so far, in samples of one channel, for the pictures to follow; `u64::MAX`
-/// while there is no sound to follow.
+/// The sound played so far, in samples of one channel, for the pictures to follow.
 struct Clock {
     written: AtomicU64,
     stream: Mutex<Option<u32>>,
@@ -56,20 +44,19 @@ struct Clock {
 }
 
 impl Player {
-    /// Starts playing `what`: a link, or words to search for. `screen` paints the picture.
+    /// Starts playing `what`: a file, a link, or words to search for. `screen` paints the picture.
     pub fn start(screen: u64, what: String) -> Player {
         let player = Player {
             stop: Arc::new(AtomicBool::new(false)),
-            children: Arc::new(Mutex::new(Vec::new())),
         };
-        let (stop, children) = (Arc::clone(&player.stop), Arc::clone(&player.children));
+        let stop = Arc::clone(&player.stop);
         let spawned = std::thread::Builder::new()
             .name("pengtube-player".into())
             .spawn(move || {
                 let Some(session) = crate::session() else {
                     return;
                 };
-                if let Err(e) = play(session, screen, &what, &stop, &children)
+                if let Err(e) = play(session, screen, &what, &stop)
                     && !stop.load(Ordering::Acquire)
                 {
                     session
@@ -86,18 +73,33 @@ impl Player {
     }
 }
 
+/// Logs the first `most` lines a program writes about itself, as they come. The rest are read
+/// too, unlogged: a program whose messages go unread is stopped.
+fn log_lines(name: &'static str, from: File, most: usize) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let Some(session) = crate::session() else {
+            return;
+        };
+        let lines = BufReader::new(from).lines().map_while(Result::ok);
+        for (n, line) in lines.enumerate() {
+            if n < most {
+                session.host.log(&format!("PengTube: {name}: {line}"));
+            }
+        }
+    })
+}
+
 fn play(
     session: &'static Session,
     screen: u64,
     what: &str,
     stop: &Arc<AtomicBool>,
-    children: &Arc<Mutex<Vec<Child>>>,
 ) -> Result<(), String> {
     // A file on this computer plays as it is; anything else is looked up on YouTube.
     let found = if std::path::Path::new(what).is_file() {
         Some((what.to_string(), what.to_string()))
     } else {
-        find(session, what, stop, children)?
+        find(session, what, stop)?
     };
     let Some((title, url)) = found else {
         return Ok(());
@@ -118,43 +120,21 @@ fn play(
     } else {
         &[]
     };
-    let ffmpeg = |args: &[&str]| -> Result<Child, String> {
-        outside("ffmpeg")
-            .args(["-nostdin", "-loglevel", "error"])
-            .args(reconnect)
-            .args(["-i", &url])
-            .args(args)
-            .arg("pipe:1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("ffmpeg: {e} (is ffmpeg installed?)"))
+    let ffmpeg = |args: &[&str]| -> Result<File, String> {
+        let mut all = vec!["-nostdin", "-loglevel", "error"];
+        all.extend_from_slice(reconnect);
+        all.extend_from_slice(&["-i", &url]);
+        all.extend_from_slice(args);
+        all.push("pipe:1");
+        let (out, err) = launch::run("ffmpeg", &all).map_err(|e| format!("ffmpeg: {e}"))?;
+        log_lines("ffmpeg", err, 20);
+        Ok(out)
     };
     let scale = format!("fps={FPS},scale={}:{}", VIDEO.0, VIDEO.1);
-    let mut picture = ffmpeg(&["-an", "-vf", &scale, "-f", "rawvideo", "-pix_fmt", "rgba"])?;
+    let frames = ffmpeg(&["-an", "-vf", &scale, "-f", "rawvideo", "-pix_fmt", "rgba"])?;
     let rate = RATE.to_string();
     let channels = CHANNELS.to_string();
-    let mut sound = ffmpeg(&["-vn", "-ac", &channels, "-ar", &rate, "-f", "f32le"])?;
-    let frames = picture.stdout.take().ok_or("no picture")?;
-    let samples = sound.stdout.take().ok_or("no sound")?;
-    for child in [&mut picture, &mut sound] {
-        if let Some(err) = child.stderr.take() {
-            std::thread::spawn(move || {
-                let Some(session) = crate::session() else {
-                    return;
-                };
-                for line in BufReader::new(err).lines().map_while(Result::ok).take(20) {
-                    session.host.log(&format!("PengTube: ffmpeg: {line}"));
-                }
-            });
-        }
-    }
-    {
-        let mut all = children.lock().unwrap_or_else(|e| e.into_inner());
-        all.push(picture);
-        all.push(sound);
-    }
+    let samples = ffmpeg(&["-vn", "-ac", &channels, "-ar", &rate, "-f", "f32le"])?;
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -177,30 +157,12 @@ fn play(
     Ok(())
 }
 
-/// `program`, run by the user's service manager when there is one, so that it has the network
-/// the title does not. Its output still comes back through the pipes given to it.
-fn outside(program: &str) -> Command {
-    static MANAGER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let manager = *MANAGER.get_or_init(|| {
-        std::env::var_os("PATH").is_some_and(|path| {
-            std::env::split_paths(&path).any(|d| d.join("systemd-run").is_file())
-        })
-    });
-    if !manager {
-        return Command::new(program);
-    }
-    let mut command = Command::new("systemd-run");
-    command.args(["--user", "--pipe", "--quiet", "--collect", "--", program]);
-    command
-}
-
 /// Looks `what` up with yt-dlp: a link, or words to search for. The video's title and stream, or
 /// `None` when PengTube closed first.
 fn find(
     session: &Session,
     what: &str,
     stop: &AtomicBool,
-    children: &Mutex<Vec<Child>>,
 ) -> Result<Option<(String, String)>, String> {
     let target = if what.contains("://") {
         what.to_string()
@@ -209,65 +171,34 @@ fn find(
     };
     session.host.log(&format!("PengTube: looking up {target}"));
     let began = Instant::now();
-    let mut finder = outside("yt-dlp")
-        .args(["--no-playlist", "-f", "18/b[height<=480]/b"])
-        .args(["--print", "title", "--print", "urls"])
-        .arg(&target)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("yt-dlp: {e} (is yt-dlp installed?)"))?;
-    let (mut found, err) = (finder.stdout.take(), finder.stderr.take());
-    session.host.log(&format!(
-        "PengTube: yt-dlp started (process {})",
-        finder.id()
-    ));
-    // Kept with the others so that closing PengTube stops a slow lookup too.
-    children
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(finder);
-    // Its messages go to the log as they come, to show where a slow lookup is.
-    let said = std::thread::spawn(move || {
-        let Some(session) = crate::session() else {
-            return;
-        };
-        let Some(err) = err else {
-            return;
-        };
-        for line in BufReader::new(err).lines().map_while(Result::ok).take(60) {
-            session.host.log(&format!("PengTube: yt-dlp: {line}"));
-        }
-    });
+    let args = [
+        "--no-playlist",
+        "-f",
+        "18/b[height<=480]/b",
+        "--print",
+        "title",
+        "--print",
+        "urls",
+        &target,
+    ];
+    let (mut found, err) = launch::run("yt-dlp", &args).map_err(|e| format!("yt-dlp: {e}"))?;
+    let said = log_lines("yt-dlp", err, 20);
     let mut out = String::new();
-    if let Some(found) = found.as_mut() {
-        let _ = found.read_to_string(&mut out);
-    }
+    let _ = found.read_to_string(&mut out);
     let _ = said.join();
-    let status = {
-        let mut all = children.lock().unwrap_or_else(|e| e.into_inner());
-        let finder = all.pop();
-        drop(all);
-        finder.and_then(|mut finder| finder.wait().ok())
-    };
     session.host.log(&format!(
-        "PengTube: yt-dlp ended after {:.1} s ({})",
-        began.elapsed().as_secs_f64(),
-        status.map_or("not waited for".into(), |s| s.to_string())
+        "PengTube: yt-dlp ended after {:.1} s",
+        began.elapsed().as_secs_f64()
     ));
     if stop.load(Ordering::Acquire) {
         return Ok(None);
-    }
-    if !status.is_some_and(|s| s.success()) {
-        return Err("yt-dlp found nothing to play".into());
     }
     let mut lines = out.lines();
     let title = lines.next().unwrap_or_default().to_string();
     let url = lines
         .next()
         .filter(|l| l.starts_with("http"))
-        .ok_or("yt-dlp gave no stream")?
+        .ok_or("yt-dlp found nothing to play")?
         .to_string();
     Ok(Some((title, url)))
 }
