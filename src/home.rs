@@ -1,6 +1,8 @@
 //! The phone's home screen: telling it apart from the phone's other screens, and drawing
 //! PengTube's icon into its first free spot, over a region read back from the title's picture.
 
+use crate::art::Art;
+
 /// The phone's screen, in pixels.
 pub const SCREEN: (u32, u32) = (512, 1024);
 
@@ -57,40 +59,38 @@ pub fn is_home(read: &[u8]) -> bool {
     home_points(read) >= HOME_POINTS
 }
 
-/// The icon's pixel at `(x, y)` of the screen, over `under`: a red ellipse with a white play
-/// triangle, its edge smoothed over one pixel.
-fn icon_pixel(x: u32, y: u32, under: [u8; 4]) -> [u8; 4] {
-    let centre = (FIRST_ICON.0, FIRST_ICON.1 + 3.0 * ROW_STEP);
-    let (dx, dy) = (x as f32 + 0.5 - centre.0, y as f32 + 0.5 - centre.1);
-    let (a, b) = ICON_RADII;
-    let r = ((dx / a).powi(2) + (dy / b).powi(2)).sqrt();
-    // How much of the pixel lies in the ellipse, over about one pixel at the edge.
-    let cover = ((1.0 - r) * a.min(b) + 0.5).clamp(0.0, 1.0);
-    if cover <= 0.0 {
-        return under;
+/// The centre of PengTube's spot: the first of the fourth row.
+const ICON_CENTRE: (f32, f32) = (FIRST_ICON.0, FIRST_ICON.1 + 3.0 * ROW_STEP);
+
+/// What the read region shows at [`ICON_AREA`], boiled down to a number that changes when it does:
+/// the icon is blended over it, so it is painted again each time this changes.
+pub fn under(read: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let (ax, ay, aw, ah) = ICON_AREA;
+    let mut hasher = std::hash::DefaultHasher::new();
+    for y in ay..ay + ah {
+        for x in ax..ax + aw {
+            at(read, x, y).hash(&mut hasher);
+        }
     }
-    // A triangle pointing right, about a third of the icon's width.
-    let (tx, ty) = (dx + 4.0, dy);
-    let half = 13.0;
-    let play = tx > -half * 0.8 && tx < half && ty.abs() < (half - tx) * 0.58;
-    let colour = if play { [255, 255, 255] } else { [230, 33, 23] };
-    let mix = |c: u8, u: u8| (f32::from(c) * cover + f32::from(u) * (1.0 - cover)).round() as u8;
-    [
-        mix(colour[0], under[0]),
-        mix(colour[1], under[1]),
-        mix(colour[2], under[2]),
-        255,
-    ]
+    hasher.finish()
 }
 
-/// The pixels to paint at [`ICON_AREA`]: the icon over what the read region shows there.
-pub fn icon(read: &[u8]) -> Vec<u8> {
+/// The pixels to paint at [`ICON_AREA`]: `art`, centred on PengTube's spot, blended over what the
+/// read region shows there.
+pub fn icon(read: &[u8], art: &Art) -> Vec<u8> {
     let (ax, ay, aw, ah) = ICON_AREA;
+    let left = (ICON_CENTRE.0 - art.width as f32 / 2.0).round() as i64;
+    let top = (ICON_CENTRE.1 - art.height as f32 / 2.0).round() as i64;
     let mut out = Vec::with_capacity((aw * ah * 4) as usize);
     for y in ay..ay + ah {
         for x in ax..ax + aw {
             let under = at(read, x, y).unwrap_or([0, 0, 0, 255]);
-            out.extend_from_slice(&icon_pixel(x, y, under));
+            let [r, g, b, a] = art.at(i64::from(x) - left, i64::from(y) - top);
+            let a = u32::from(a);
+            let mix =
+                |c: u8, u: u8| ((u32::from(c) * a + u32::from(u) * (255 - a) + 127) / 255) as u8;
+            out.extend_from_slice(&[mix(r, under[0]), mix(g, under[1]), mix(b, under[2]), 255]);
         }
     }
     out
@@ -165,29 +165,62 @@ mod tests {
     }
 
     #[test]
-    fn the_icon_keeps_the_picture_around_it_and_is_red_with_a_white_middle() {
-        let under = [1, 2, 3, 255];
-        let painted = icon(&region(|_, _| under));
+    fn the_icon_is_blended_over_the_picture_and_keeps_it_around() {
+        let under = [100, 50, 0, 255];
+        let read = region(|_, _| under);
+        let (ax, ay, aw, _) = ICON_AREA;
+        let at_screen = |painted: &[u8], x: u32, y: u32| {
+            let i = (((y - ay) * aw + (x - ax)) * 4) as usize;
+            [painted[i], painted[i + 1], painted[i + 2], painted[i + 3]]
+        };
+        let (cx, cy) = (ICON_CENTRE.0 as u32, ICON_CENTRE.1 as u32);
+        let cases = [
+            ("opaque", [0, 0, 255, 255], [0, 0, 255, 255]),
+            ("half see-through", [0, 0, 255, 128], [50, 25, 128, 255]),
+            ("see-through", [0, 0, 255, 0], under),
+        ];
+        for (name, colour, want) in cases {
+            let art = Art {
+                width: 75,
+                height: 85,
+                rgba: colour.repeat(75 * 85),
+            };
+            let painted = icon(&read, &art);
+            assert_eq!(at_screen(&painted, cx, cy), want, "{name}: the centre");
+            assert_eq!(
+                at_screen(&painted, ax, ay),
+                under,
+                "{name}: a corner outside the art"
+            );
+        }
+    }
+
+    #[test]
+    fn the_built_in_icon_is_red_with_a_white_middle() {
+        let painted = icon(&region(|_, _| [1, 2, 3, 255]), &crate::art::built_in());
         let (ax, ay, aw, _) = ICON_AREA;
         let px = |x: u32, y: u32| {
             let i = (((y - ay) * aw + (x - ax)) * 4) as usize;
             [painted[i], painted[i + 1], painted[i + 2], painted[i + 3]]
         };
-        let centre = (FIRST_ICON.0 as u32, (FIRST_ICON.1 + 3.0 * ROW_STEP) as u32);
-        assert_eq!(
-            px(ax, ay),
-            under,
-            "a corner of the area is outside the icon"
+        let (cx, cy) = (ICON_CENTRE.0 as u32, ICON_CENTRE.1 as u32);
+        assert_eq!(px(cx, cy), [255, 255, 255, 255], "the play triangle");
+        assert_eq!(px(cx, cy - 35), [230, 33, 23, 255], "above the triangle");
+    }
+
+    #[test]
+    fn what_lies_under_the_icon_changes_its_number() {
+        let white = under(&region(|_, _| [255; 4]));
+        assert_eq!(white, under(&region(|_, _| [255; 4])), "the same picture");
+        assert_ne!(
+            white,
+            under(&region(|_, _| [250, 250, 250, 255])),
+            "a fading picture"
         );
         assert_eq!(
-            px(centre.0, centre.1),
-            [255, 255, 255, 255],
-            "the play triangle"
-        );
-        assert_eq!(
-            px(centre.0, centre.1 - 35),
-            [230, 33, 23, 255],
-            "above the triangle"
+            white,
+            under(&region(|_, y| if y < 600.0 { [0; 4] } else { [255; 4] })),
+            "a change away from the icon"
         );
     }
 }

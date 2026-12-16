@@ -4,12 +4,13 @@
 //! its home screen, draws PengTube's icon in the first free spot. Opening it and the player come
 //! in later steps.
 
+mod art;
 mod home;
 
-use std::ffi::c_char;
+use std::ffi::{CStr, c_char};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
 
 use pengvin_mod::Install;
 use pengvin_mod::session::{Init, Listeners, ScreenWatcher, Session};
@@ -19,13 +20,24 @@ const MINOR: u16 = 7;
 
 /// The phone screen watcher's handle, 0 before it is registered.
 static WATCHER: AtomicU64 = AtomicU64::new(0);
-/// The screen PengTube's icon is painted on, 0 for none.
-static PAINTED: AtomicU64 = AtomicU64::new(0);
-/// The screen last read showing the home screen, and when. The title draws the phone's screen in
-/// passes and a read may catch one before the icons are drawn, so the home screen counts as gone
-/// only once no read has shown it for [`HOME_GONE`].
-static LAST_HOME: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
-const HOME_GONE: Duration = Duration::from_millis(600);
+/// What PengTube has painted: the screen its icon is on (0 for none), a number for what lay under
+/// it then, and how many reads in a row have not shown the home screen since.
+struct Painted {
+    screen: u64,
+    under: u64,
+    misses: u32,
+}
+static PAINTED: Mutex<Painted> = Mutex::new(Painted {
+    screen: 0,
+    under: 0,
+    misses: 0,
+});
+/// The title draws the phone's screen in passes and a read may catch one before the icons are
+/// drawn, so the icon is taken away only after this many reads in a row without them.
+const HOME_GONE: u32 = 2;
+
+/// The icon's picture: the player's PNG next to the mod, or the built-in one.
+static ART: OnceLock<art::Art> = OnceLock::new();
 
 /// The session table, kept for callbacks that run after initialization.
 struct Shared(Session);
@@ -45,7 +57,7 @@ const _: Init = pengvin_mod_v2;
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pengvin_mod_v2(
     session: &Session,
-    _ini: *const c_char,
+    ini: *const c_char,
     _install: &mut Install,
     listeners: &mut Listeners,
 ) -> bool {
@@ -57,6 +69,12 @@ pub unsafe extern "C" fn pengvin_mod_v2(
         return false;
     }
     let _ = SESSION.set(Shared(*session));
+    // SAFETY: PengVIn passes a nul-terminated path, or null.
+    let ini = (!ini.is_null()).then(|| unsafe { CStr::from_ptr(ini) });
+    let _ = ART.set(load_art(
+        session,
+        ini.map(|p| PathBuf::from(p.to_string_lossy().as_ref())),
+    ));
     let (width, height) = home::SCREEN;
     let (read_x, read_y, read_width, read_height) = home::READ;
     let watcher = ScreenWatcher {
@@ -67,7 +85,7 @@ pub unsafe extern "C" fn pengvin_mod_v2(
         read_y,
         read_width,
         read_height,
-        read_every_ms: 33,
+        read_every_ms: 0,
         on_read: Some(on_read),
     };
     match session.screens.watch(&watcher, 0) {
@@ -83,38 +101,76 @@ pub unsafe extern "C" fn pengvin_mod_v2(
     true
 }
 
-/// A read of a phone-sized screen: paints the icon on it while it shows the home screen, and takes
-/// it away once that screen shows something else.
+/// The icon's picture: `<mod>.png` beside the mod's ini, `<mod>.ini`, when there is one.
+fn load_art(session: &Session, ini: Option<PathBuf>) -> art::Art {
+    let Some(path) = ini.map(|p| p.with_extension("png")).filter(|p| p.exists()) else {
+        return art::built_in();
+    };
+    match art::load(&path) {
+        Ok(art) => {
+            session
+                .host
+                .log(&format!("PengTube: the icon is {}", path.display()));
+            art
+        }
+        Err(e) => {
+            session.host.log(&format!(
+                "PengTube: {} is not a picture PengTube can read ({e}), using the built-in icon",
+                path.display()
+            ));
+            art::built_in()
+        }
+    }
+}
+
+/// A read of a phone-sized screen: paints the icon on it while it shows the home screen, again
+/// whenever what lies under the icon changes, and takes it away once that screen shows something
+/// else.
 unsafe extern "C" fn on_read(_user: usize, screen: u64, rgba: *const u8, len: usize) {
-    let Some(Shared(session)) = SESSION.get() else {
+    let (Some(Shared(session)), Some(art)) = (SESSION.get(), ART.get()) else {
         return;
     };
     // SAFETY: PengVIn lends the read's pixels for this call.
     let read = unsafe { std::slice::from_raw_parts(rgba, len) };
     note(session, screen, read);
     let watcher = WATCHER.load(Ordering::Acquire);
-    let (x, y, width, height) = home::ICON_AREA;
-    let now = Instant::now();
-    let mut last_home = LAST_HOME.lock().unwrap_or_else(|e| e.into_inner());
+    let area = home::ICON_AREA;
+    let mut painted = PAINTED.lock().unwrap_or_else(|e| e.into_inner());
     if home::is_home(read) {
-        *last_home = Some((screen, now));
-        if PAINTED.load(Ordering::Acquire) != screen
-            && session
-                .screens
-                .paint(watcher, screen, (x, y, width, height), &home::icon(read))
-        {
-            PAINTED.store(screen, Ordering::Release);
-            session
-                .host
-                .log("PengTube: the icon is on the phone's home screen");
+        painted.misses = 0;
+        let under = home::under(read);
+        if painted.screen == screen && painted.under == under {
+            return;
         }
-    } else if PAINTED.load(Ordering::Acquire) == screen
-        && last_home.is_none_or(|(s, at)| s != screen || now.duration_since(at) >= HOME_GONE)
-    {
-        session
+        if painted.screen != 0 && painted.screen != screen {
+            session.screens.paint(watcher, painted.screen, area, &[]);
+        }
+        let first = painted.screen != screen;
+        if session
             .screens
-            .paint(watcher, screen, (x, y, width, height), &[]);
-        PAINTED.store(0, Ordering::Release);
+            .paint(watcher, screen, area, &home::icon(read, art))
+        {
+            *painted = Painted {
+                screen,
+                under,
+                misses: 0,
+            };
+            if first {
+                session
+                    .host
+                    .log("PengTube: the icon is on the phone's home screen");
+            }
+        }
+    } else if painted.screen == screen {
+        painted.misses += 1;
+        if painted.misses >= HOME_GONE {
+            session.screens.paint(watcher, screen, area, &[]);
+            *painted = Painted {
+                screen: 0,
+                under: 0,
+                misses: 0,
+            };
+        }
     }
 }
 

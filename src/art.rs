@@ -1,0 +1,178 @@
+//! PengTube's icon as pixels: the player's own picture, or the built-in red play icon.
+
+use std::path::Path;
+
+/// The icon's size on the phone's screen: the size of the title's own icons. The screen is
+/// stretched when shown, so a circle drawn on a square canvas looks round there at this size.
+pub const SIZE: (u32, u32) = (75, 85);
+
+/// An RGBA picture, its alpha not premultiplied.
+pub struct Art {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl Art {
+    /// The pixel at `(x, y)`, transparent outside the picture.
+    pub fn at(&self, x: i64, y: i64) -> [u8; 4] {
+        if x < 0 || y < 0 || x >= i64::from(self.width) || y >= i64::from(self.height) {
+            return [0; 4];
+        }
+        let i = ((y * i64::from(self.width) + x) * 4) as usize;
+        [
+            self.rgba[i],
+            self.rgba[i + 1],
+            self.rgba[i + 2],
+            self.rgba[i + 3],
+        ]
+    }
+}
+
+/// The built-in icon: a red ellipse with a white play triangle, its edge smoothed over a pixel.
+pub fn built_in() -> Art {
+    let (width, height) = SIZE;
+    let (a, b) = (width as f32 / 2.0, height as f32 / 2.0);
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let (dx, dy) = (x as f32 + 0.5 - a, y as f32 + 0.5 - b);
+            let r = ((dx / a).powi(2) + (dy / b).powi(2)).sqrt();
+            let cover = ((1.0 - r) * a.min(b) + 0.5).clamp(0.0, 1.0);
+            // A triangle pointing right, about a third of the icon's width.
+            let (tx, half) = (dx + 4.0, 13.0);
+            let play = tx > -half * 0.8 && tx < half && dy.abs() < (half - tx) * 0.58;
+            let [r, g, b] = if play { [255, 255, 255] } else { [230, 33, 23] };
+            rgba.extend_from_slice(&[r, g, b, (cover * 255.0).round() as u8]);
+        }
+    }
+    Art {
+        width,
+        height,
+        rgba,
+    }
+}
+
+/// Reads a PNG and shrinks or grows it to [`SIZE`].
+pub fn load(path: &Path) -> Result<Art, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    // Palettes, grey and 16-bit channels come out as 8-bit RGB or RGBA.
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
+    let mut pixels = vec![0; reader.output_buffer_size()];
+    let frame = reader.next_frame(&mut pixels).map_err(|e| e.to_string())?;
+    let rgba: Vec<u8> = match frame.color_type {
+        png::ColorType::Rgba => pixels[..frame.buffer_size()].to_vec(),
+        png::ColorType::Rgb => pixels[..frame.buffer_size()]
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect(),
+        png::ColorType::GrayscaleAlpha => pixels[..frame.buffer_size()]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[0], p[0], p[1]])
+            .collect(),
+        png::ColorType::Grayscale => pixels[..frame.buffer_size()]
+            .iter()
+            .flat_map(|&v| [v, v, v, 255])
+            .collect(),
+        other => return Err(format!("unexpected colour type {other:?}")),
+    };
+    let source = Art {
+        width: frame.width,
+        height: frame.height,
+        rgba,
+    };
+    Ok(resize(&source, SIZE.0, SIZE.1))
+}
+
+/// `source` at `width` x `height`: each pixel the average of the source pixels it covers (or the
+/// nearest when growing), weighted by alpha so transparent pixels lend no colour.
+pub fn resize(source: &Art, width: u32, height: u32) -> Art {
+    let (sx, sy) = (
+        source.width as f64 / width as f64,
+        source.height as f64 / height as f64,
+    );
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        let (y0, y1) = span(y, sy);
+        for x in 0..width {
+            let (x0, x1) = span(x, sx);
+            let mut sum = [0u64; 4];
+            let mut count = 0u64;
+            for v in y0..y1 {
+                for u in x0..x1 {
+                    let [r, g, b, a] = source.at(u, v).map(u64::from);
+                    sum = [sum[0] + r * a, sum[1] + g * a, sum[2] + b * a, sum[3] + a];
+                    count += 1;
+                }
+            }
+            let alpha = sum[3];
+            let colour = |c: u64| (c + alpha / 2).checked_div(alpha).unwrap_or(0) as u8;
+            let a = ((alpha + count / 2) / count.max(1)) as u8;
+            rgba.extend_from_slice(&[colour(sum[0]), colour(sum[1]), colour(sum[2]), a]);
+        }
+    }
+    Art {
+        width,
+        height,
+        rgba,
+    }
+}
+
+/// The source pixels a destination pixel covers along one axis: at least one.
+fn span(i: u32, scale: f64) -> (i64, i64) {
+    let start = (f64::from(i) * scale).floor() as i64;
+    let end = (f64::from(i + 1) * scale).ceil() as i64;
+    (start, end.max(start + 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn art(width: u32, height: u32, pixels: &[[u8; 4]]) -> Art {
+        Art {
+            width,
+            height,
+            rgba: pixels.concat(),
+        }
+    }
+
+    #[test]
+    fn shrinking_averages_and_transparent_pixels_lend_no_colour() {
+        let (red, clear_blue) = ([255, 0, 0, 255], [0, 0, 255, 0]);
+        let cases = [
+            ("all red", [red; 4], [255, 0, 0, 255]),
+            (
+                "half clear",
+                [red, clear_blue, red, clear_blue],
+                [255, 0, 0, 128],
+            ),
+            ("all clear", [clear_blue; 4], [0, 0, 0, 0]),
+        ];
+        for (name, pixels, want) in cases {
+            assert_eq!(resize(&art(2, 2, &pixels), 1, 1).rgba, want, "{name}");
+        }
+    }
+
+    #[test]
+    fn growing_repeats_the_nearest_pixel() {
+        let source = art(2, 1, &[[1, 2, 3, 255], [4, 5, 6, 255]]);
+        let grown = resize(&source, 4, 1);
+        assert_eq!(
+            grown.rgba,
+            [
+                [1, 2, 3, 255],
+                [1, 2, 3, 255],
+                [4, 5, 6, 255],
+                [4, 5, 6, 255]
+            ]
+            .concat()
+        );
+    }
+}

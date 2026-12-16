@@ -2,7 +2,7 @@
 
 A YouTube app for the title's in-game phone, as a [PengVIn](https://github.com/lobomfz/PengVIn) mod.
 
-**Status:** early. The mod loads and says so in PengVIn's log; nothing shows on the phone yet.
+**Status:** early. PengTube's icon shows on the phone's home screen; it doesn't open yet.
 
 ## Build
 
@@ -11,6 +11,13 @@ cargo build --release
 ```
 
 The mod is `target/release/libpengtube.so`. Copy it into your PengVIn Mods folder and turn it on in the Mods page.
+
+## Your own icon
+
+Put a PNG next to the mod with the same name: `libpengtube.png` beside `libpengtube.so`. It is
+fitted to 75×85 pixels, the size of the title's own icons, and blended over the home screen by its
+transparency. The phone's screen is stretched sideways in the game, so a picture drawn at 75×85
+looks a little tall in an editor but round on the phone.
 
 ## Credits
 
