@@ -1,11 +1,11 @@
 # PengTube
 
-A YouTube app for the title's in-game phone, as a [PengVIn](https://github.com/lobomfz/PengVIn) mod.
+A YouTube app for the in-game phone, as a native PengVIn mod.
 
 ## Needs
 
 - PengVIn with mod ABI v1.4, which adds screens and programs for mods
-  ([lobomfz/PengVIn#2935](https://github.com/lobomfz/PengVIn/pull/2935)). On an older PengVIn,
+  (2935). On an older PengVIn,
   PengTube loads but shows nothing on the phone.
 - [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) and `ffmpeg`, from your distribution's packages.
   YouTube often breaks older `yt-dlp` releases, so keep it up to date.
