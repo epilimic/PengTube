@@ -7,6 +7,7 @@
 mod home;
 
 use std::ffi::c_char;
+use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -67,7 +68,7 @@ pub unsafe extern "C" fn pengvin_mod_v2(
         read_y,
         read_width,
         read_height,
-        read_every_ms: 33,
+        read_every_ms: 200,
         on_read: Some(on_read),
     };
     match session.screens.watch(&watcher, 0) {
@@ -145,10 +146,39 @@ fn note(session: &Session, screen: u64, read: &[u8]) {
     if changed && *lines < 300 {
         *lines += 1;
         let home = home::is_home(read);
+        let saved = if *lines <= 20 {
+            save(session, *lines, read)
+        } else {
+            String::new()
+        };
         session.host.log(&format!(
             "PengTube: screen {screen:#x}: mark #{r:02x}{g:02x}{b:02x}, \
-             icon centre #{cr:02x}{cg:02x}{cb:02x}, home {home}"
+             icon centre #{cr:02x}{cg:02x}{cb:02x}, home {home}{saved}"
         ));
+    }
+}
+
+/// Saves a read of the whole screen as `reads/read-NN.png` in the mod's data folder, for looking
+/// at by hand while the home screen's detection is tuned. Says where, or why not.
+fn save(session: &Session, n: u32, read: &[u8]) -> String {
+    // SAFETY: PengVIn's data folder path is nul-terminated and lives for the process.
+    let data = unsafe { std::ffi::CStr::from_ptr(session.data_dir) };
+    let dir = std::path::Path::new(std::ffi::OsStr::from_bytes(data.to_bytes())).join("reads");
+    let path = dir.join(format!("read-{n:02}.png"));
+    let (_, _, width, height) = home::READ;
+    let written = std::fs::create_dir_all(&dir)
+        .map_err(|e| e.to_string())
+        .and_then(|()| {
+            let file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+            let mut png = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+            png.set_color(png::ColorType::Rgba);
+            png.set_depth(png::BitDepth::Eight);
+            let mut png = png.write_header().map_err(|e| e.to_string())?;
+            png.write_image_data(read).map_err(|e| e.to_string())
+        });
+    match written {
+        Ok(()) => format!(", saved {}", path.display()),
+        Err(why) => format!(", not saved: {why}"),
     }
 }
 

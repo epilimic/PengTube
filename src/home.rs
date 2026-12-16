@@ -4,9 +4,9 @@
 /// The phone's screen, in pixels.
 pub const SCREEN: (u32, u32) = (512, 1024);
 
-/// The region read back from the screen: it holds the colour checked to know the home screen and
-/// the spot PengTube's icon goes to. `(x, y, width, height)`.
-pub const READ: (u32, u32, u32, u32) = (40, 340, 120, 440);
+/// The region read back from the screen: for now all of it, while what tells the home screen apart
+/// is being tuned. `(x, y, width, height)`.
+pub const READ: (u32, u32, u32, u32) = (0, 0, 512, 1024);
 
 /// Where the home screen's top-left icon has a known colour, and the colour.
 const HOME_MARK: (u32, u32) = (99, 350);
