@@ -98,7 +98,7 @@ fn play(
     session.host.log(&format!("PengTube: looking up {target}"));
     let began = Instant::now();
     let mut finder = Command::new("yt-dlp")
-        .args(["--no-playlist", "-f", "18/b[height<=480]/b"])
+        .args(["--verbose", "--no-playlist", "-f", "18/b[height<=480]/b"])
         .args(["--print", "title", "--print", "urls"])
         .arg(&target)
         .stdin(Stdio::null())
@@ -107,39 +107,46 @@ fn play(
         .spawn()
         .map_err(|e| format!("yt-dlp: {e} (is yt-dlp installed?)"))?;
     let (mut found, err) = (finder.stdout.take(), finder.stderr.take());
+    session.host.log(&format!(
+        "PengTube: yt-dlp started (process {})",
+        finder.id()
+    ));
     // Kept with the others so that closing PengTube stops a slow lookup too.
     children
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(finder);
-    let why = std::thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(mut err) = err {
-            let _ = err.read_to_string(&mut text);
+    // Its messages go to the log as they come, to show where a slow lookup is.
+    let said = std::thread::spawn(move || {
+        let Some(session) = crate::session() else {
+            return;
+        };
+        let Some(err) = err else {
+            return;
+        };
+        for line in BufReader::new(err).lines().map_while(Result::ok).take(60) {
+            session.host.log(&format!("PengTube: yt-dlp: {line}"));
         }
-        text
     });
     let mut out = String::new();
     if let Some(found) = found.as_mut() {
         let _ = found.read_to_string(&mut out);
     }
-    let why = why.join().unwrap_or_default();
+    let _ = said.join();
     let status = {
         let mut all = children.lock().unwrap_or_else(|e| e.into_inner());
         let finder = all.pop();
         drop(all);
         finder.and_then(|mut finder| finder.wait().ok())
     };
+    session.host.log(&format!(
+        "PengTube: yt-dlp ended after {:.1} s ({})",
+        began.elapsed().as_secs_f64(),
+        status.map_or("not waited for".into(), |s| s.to_string())
+    ));
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
-    for line in why.lines().filter(|l| !l.trim().is_empty()).take(10) {
-        session.host.log(&format!("PengTube: yt-dlp: {line}"));
-    }
-    session.host.log(&format!(
-        "PengTube: yt-dlp took {:.1} s",
-        began.elapsed().as_secs_f64()
-    ));
     if !status.is_some_and(|s| s.success()) {
         return Err("yt-dlp found nothing to play".into());
     }
