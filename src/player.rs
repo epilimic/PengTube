@@ -406,29 +406,40 @@ fn progress(frame: &mut [u8], size: (u32, u32), done: f64) {
 
 /// `frame`, `size` pixels as the phone shows them at 16:9, turned a quarter to the right so its
 /// top runs down the screen's right edge, and stretched over the whole screen into `out`.
+/// Where a run of the picture comes from along one side of the frame: the two neighbours
+/// it blends, as offsets, and how far it lies towards the second, out of 256.
+fn samples(screen: usize, frame: usize, stride: usize, reversed: bool) -> Vec<(usize, usize, u32)> {
+    (0..screen)
+        .map(|i| {
+            let i = if reversed { screen - 1 - i } else { i };
+            let at = ((i as f32 + 0.5) * frame as f32 / screen as f32 - 0.5).max(0.0);
+            let first = (at as usize).min(frame - 1);
+            let second = (first + 1).min(frame - 1);
+            let towards = (at.fract() * 256.0).round() as u32;
+            (first * stride, second * stride, towards)
+        })
+        .collect()
+}
+
+/// Turns a frame a quarter clockwise and stretches it over the whole screen, so its top
+/// runs down the right edge.
 fn turn_to_fill(frame: &[u8], size: (u32, u32), out: &mut Vec<u8>) {
     let (width, height) = (size.0 as usize, size.1 as usize);
     let (screen_width, screen_height) = (SCREEN.0 as usize, SCREEN.1 as usize);
     out.resize(screen_width * screen_height * 4, 0);
-    let at = |x: usize, y: usize| {
-        let i = (y.min(height - 1) * width + x.min(width - 1)) * 4;
-        &frame[i..i + 4]
-    };
-    for sy in 0..screen_height {
-        // Down the screen is along the frame, left to right.
-        let fx = (sy as f32 + 0.5) * width as f32 / screen_height as f32 - 0.5;
-        let (x0, tx) = (fx.max(0.0).floor() as usize, fx.max(0.0).fract());
-        for sx in 0..screen_width {
-            // Leftward on the screen is down the frame.
-            let fy = (screen_width - 1 - sx) as f32 + 0.5;
-            let fy = fy * height as f32 / screen_width as f32 - 0.5;
-            let (y0, ty) = (fy.max(0.0).floor() as usize, fy.max(0.0).fract());
-            let o = (sy * screen_width + sx) * 4;
-            for c in 0..4 {
-                let top = f32::from(at(x0, y0)[c]) * (1.0 - tx) + f32::from(at(x0 + 1, y0)[c]) * tx;
-                let bottom = f32::from(at(x0, y0 + 1)[c]) * (1.0 - tx)
-                    + f32::from(at(x0 + 1, y0 + 1)[c]) * tx;
-                out[o + c] = (top * (1.0 - ty) + bottom * ty).round() as u8;
+    // Down the screen is along the frame, left to right; leftward is down it.
+    let columns = samples(screen_height, width, 4, false);
+    let rows = samples(screen_width, height, width * 4, true);
+    for (line, &(left, right, across)) in out.chunks_exact_mut(screen_width * 4).zip(&columns) {
+        let stay = 256 - across;
+        for (pixel, &(top, bottom, down)) in line.as_chunks_mut::<4>().0.iter_mut().zip(&rows) {
+            let up = 256 - down;
+            let (a, b) = (&frame[top + left..][..4], &frame[top + right..][..4]);
+            let (c, d) = (&frame[bottom + left..][..4], &frame[bottom + right..][..4]);
+            for k in 0..4 {
+                let upper = u32::from(a[k]) * stay + u32::from(b[k]) * across;
+                let lower = u32::from(c[k]) * stay + u32::from(d[k]) * across;
+                pixel[k] = ((upper * up + lower * down + (1 << 15)) >> 16) as u8;
             }
         }
     }
