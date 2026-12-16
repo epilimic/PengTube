@@ -290,13 +290,15 @@ fn act(app: &mut App, press: impl FnOnce(&mut App) -> Action) -> bool {
                 return false;
             };
             let link = format!("https://www.youtube.com/watch?v={}", entry.id);
+            let id = entry.id.clone();
             app.play(index);
             let mut playing = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
             // The old one stops before the new one starts.
             playing.player = None;
             playing.paused_by_closing = false;
             let video = VIDEO.load(Ordering::Acquire);
-            playing.player = Some(player::Player::start(video, link, app.turned));
+            let ended = Box::new(move || finished(&id));
+            playing.player = Some(player::Player::start(video, link, app.turned, ended));
         }
         Action::Pause => {
             let playing = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
@@ -318,6 +320,22 @@ fn act(app: &mut App, press: impl FnOnce(&mut App) -> Action) -> bool {
         Action::Close => return true,
     }
     false
+}
+
+/// The video `id` played to its end: the next in the feed plays.
+fn finished(id: &str) {
+    let Some(session) = crate::session() else {
+        return;
+    };
+    let mut guard = lock();
+    let Some(app) = guard.as_mut() else {
+        return;
+    };
+    let Some(next) = app.after(id) else {
+        return;
+    };
+    act(app, |_| Action::Play(next));
+    redraw(session, app);
 }
 
 /// Starts searching for `query`: the feed says so until the results come, then fills in their

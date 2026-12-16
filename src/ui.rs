@@ -171,6 +171,16 @@ impl App {
         self.follow();
     }
 
+    /// The feed's video after `id`, to play when `id` ends: none unless `id` is the one playing
+    /// and is still in the feed.
+    pub fn after(&self, id: &str) -> Option<usize> {
+        if self.playing.as_deref() != Some(id) {
+            return None;
+        }
+        let at = self.entries.iter().position(|e| e.id == id)?;
+        (at + 1 < self.entries.len()).then_some(at + 1)
+    }
+
     /// One press of the arrows, accept or back, as `nav` bits.
     pub fn press(&mut self, press: u8) -> Action {
         if self.typing.is_some() {
@@ -653,6 +663,24 @@ mod tests {
             app.found((0..rows).map(|n| entry(&n.to_string())).collect());
             assert_eq!(app.spot, want, "{name}");
         }
+    }
+
+    #[test]
+    fn the_video_after_the_one_that_ends_plays_next() {
+        let cases = [
+            ("the next in the feed", 2, "2", Some(3)),
+            ("none after the last", 4, "4", None),
+            ("not one that no longer plays", 2, "1", None),
+        ];
+        for (name, playing, ended, want) in cases {
+            let mut app = app_with(5);
+            app.play(playing);
+            assert_eq!(app.after(ended), want, "{name}");
+        }
+        let mut app = app_with(5);
+        app.play(2);
+        app.found(vec![entry("7"), entry("8")]);
+        assert_eq!(app.after("2"), None, "not once the feed changed");
     }
 
     #[test]

@@ -75,8 +75,14 @@ struct Clock {
 
 impl Player {
     /// Starts playing `what`: a file, a link, or words to search for. `screen` paints the picture,
-    /// `turned` to fill the screen.
-    pub fn start(screen: u64, what: String, turned: bool) -> Player {
+    /// `turned` to fill the screen. `ended` is called if it plays to its end without being
+    /// stopped.
+    pub fn start(
+        screen: u64,
+        what: String,
+        turned: bool,
+        ended: Box<dyn FnOnce() + Send>,
+    ) -> Player {
         let player = Player {
             stop: Arc::new(AtomicBool::new(false)),
             paused: Arc::new(AtomicBool::new(false)),
@@ -95,12 +101,13 @@ impl Player {
                 let Some(session) = crate::session() else {
                     return;
                 };
-                if let Err(e) = play(session, screen, &what, &flags)
-                    && !flags.stop.load(Ordering::Acquire)
-                {
-                    session
+                match play(session, screen, &what, &flags) {
+                    _ if flags.stopped() => {}
+                    Ok(true) => ended(),
+                    Ok(false) => {}
+                    Err(e) => session
                         .host
-                        .log(&format!("PengTube: cannot play {what}: {e}"));
+                        .log(&format!("PengTube: cannot play {what}: {e}")),
                 }
             });
         if let (Err(e), Some(session)) = (spawned, crate::session()) {
@@ -128,7 +135,8 @@ fn log_lines(name: &'static str, from: File, most: usize) -> std::thread::JoinHa
     })
 }
 
-fn play(session: &'static Session, screen: u64, what: &str, flags: &Flags) -> Result<(), String> {
+/// Plays `what` until it ends or is stopped. Whether any of it played.
+fn play(session: &'static Session, screen: u64, what: &str, flags: &Flags) -> Result<bool, String> {
     // A file on this computer plays as it is; anything else yt-dlp fetches from YouTube, a link
     // or the first video words find, and hands to ffmpeg as it comes.
     let file = std::path::Path::new(what).is_file();
@@ -172,7 +180,7 @@ fn play(session: &'static Session, screen: u64, what: &str, flags: &Flags) -> Re
     log_lines("player", err, 20);
     let sound = extra.into_iter().next().ok_or("no sound")?;
     if flags.stopped() {
-        return Ok(());
+        return Ok(false);
     }
     let (width, height) = VIDEO;
     let frames = read_ahead(out, (width * height * 4) as usize, FRAMES_AHEAD);
@@ -184,7 +192,7 @@ fn play(session: &'static Session, screen: u64, what: &str, flags: &Flags) -> Re
         started: Mutex::new(None),
     });
     let (sound_clock, sound_flags) = (Arc::clone(&clock), flags.clone());
-    std::thread::Builder::new()
+    let sound = std::thread::Builder::new()
         .name("pengtube-sound".into())
         .spawn(move || {
             if let Some(session) = crate::session() {
@@ -192,8 +200,10 @@ fn play(session: &'static Session, screen: u64, what: &str, flags: &Flags) -> Re
             }
         })
         .map_err(|e| e.to_string())?;
-    show_pictures(session, screen, frames, &clock, flags);
-    Ok(())
+    let shown = show_pictures(session, screen, frames, &clock, flags);
+    // The sound plays out before anything plays next.
+    let _ = sound.join();
+    Ok(shown > 0 || clock.written.load(Ordering::Acquire) > 0)
 }
 
 /// Reads `from` in whole chunks of `size` bytes, up to `most` of them ahead of what is taken:
@@ -276,14 +286,14 @@ fn heard(session: &Session, clock: &Clock) -> Option<f64> {
 }
 
 /// Paints each decoded frame when the sound reaches it, skipping frames that are already late:
-/// at its place under the search, or turned to fill the screen.
+/// at its place under the search, or turned to fill the screen. How many frames came.
 fn show_pictures(
     session: &Session,
     screen: u64,
     from: Receiver<Vec<u8>>,
     clock: &Clock,
     flags: &Flags,
-) {
+) -> u64 {
     let when = home::points();
     let begun = Instant::now();
     let mut index = 0u64;
@@ -354,6 +364,7 @@ fn show_pictures(
     }
     // A frame painted after PengTube closed would stay; the last word is to paint nothing.
     clear();
+    index
 }
 
 /// `frame`, `size` pixels as the phone shows them at 16:9, turned a quarter to the right so its
