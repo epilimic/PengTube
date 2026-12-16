@@ -1,6 +1,6 @@
 //! PengTube's screen while it is open, kept between openings: the search, the feed, the highlight
-//! and the video stay as they were. The search and the switch are saved beside the mod, so the
-//! random penguin search is only for the very first opening.
+//! and the video stay as they were. Each time the title starts, the first opening searches for
+//! penguins; the switch is saved beside the mod.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -13,7 +13,7 @@ use crate::ui::{self, Action, App};
 use crate::{feed, home, player};
 
 static APP: Mutex<Option<App>> = Mutex::new(None);
-/// Where the search and the switch are saved.
+/// Where the switch is saved.
 static SAVED: OnceLock<PathBuf> = OnceLock::new();
 /// The screen's backdrop, and the player's name pill sized for the top.
 static BACKDROP: OnceLock<Art> = OnceLock::new();
@@ -41,7 +41,7 @@ pub static PLAYING: Mutex<Playing> = Mutex::new(Playing {
     paused_by_closing: false,
 });
 
-/// Sets the screen up at load: `saved` is where the search and the switch are kept.
+/// Sets the screen up at load: `saved` is where the switch is kept.
 pub fn start(
     saved: PathBuf,
     backdrop: Art,
@@ -50,7 +50,8 @@ pub fn start(
     (screen, video): (u64, u64),
 ) {
     let text = std::fs::read_to_string(&saved).unwrap_or_default();
-    let query = setting(&text, "search").unwrap_or_else(|| random_penguins("").to_string());
+    // Each time the title starts, PengTube first opens on penguins.
+    let query = random_penguins("").to_string();
     let background = setting(&text, "background").is_some_and(|v| v == "on");
     let _ = SAVED.set(saved);
     let _ = BACKDROP.set(backdrop);
@@ -114,7 +115,7 @@ fn save(app: &App) {
         return;
     };
     let switch = if app.background { "on" } else { "off" };
-    let text = format!("search = {}\nbackground = {switch}\n", app.query);
+    let text = format!("background = {switch}\n");
     let _ = std::fs::write(path, text);
 }
 
@@ -243,10 +244,7 @@ fn act(app: &mut App, press: impl FnOnce(&mut App) -> Action) -> bool {
     TYPING.store(app.typing.is_some(), Ordering::Release);
     match action {
         Action::None | Action::Redraw => {}
-        Action::Search(query) => {
-            save(app);
-            search(app, query);
-        }
+        Action::Search(query) => search(app, query),
         Action::Play(index) => {
             let Some(entry) = app.entries.get(index) else {
                 return false;
@@ -268,7 +266,6 @@ fn act(app: &mut App, press: impl FnOnce(&mut App) -> Action) -> bool {
         Action::Background(_) => save(app),
         Action::Penguins => {
             app.query = random_penguins(&app.query).to_string();
-            save(app);
             search(app, app.query.clone());
         }
         Action::Close => return true,
@@ -345,19 +342,19 @@ mod tests {
 
     #[test]
     fn saved_settings_are_read_back() {
-        let text = "search = penguin slide\nbackground = on\n";
+        let text = "background = on\nvolume = 3\n";
         let cases = [
-            ("search", Some("penguin slide")),
             ("background", Some("on")),
+            ("volume", Some("3")),
             ("missing", None),
         ];
         for (name, want) in cases {
             assert_eq!(setting(text, name).as_deref(), want, "{name}");
         }
         assert_eq!(
-            setting("search =\n", "search"),
+            setting("background =\n", "background"),
             None,
-            "an empty search is none"
+            "empty is none"
         );
     }
 

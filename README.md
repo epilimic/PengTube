@@ -18,9 +18,10 @@ The mod is `target/release/libpengtube.so`. Copy it into your PengVIn Mods folde
 
 ## Using it
 
-PengTube opens on a search box, a switch, and a feed of what the search found. The first time, it
-searches for penguins; after that it opens on your last search. PengTube's icon at the left of the
-search box searches for penguins again, one of 150 searches picked at random.
+PengTube opens on a search box, a switch, and a feed of what the search found. Each time the game
+starts, its first opening searches for penguins; after that it opens as you left it. PengTube's
+icon at the left of the search box searches for penguins again, one of 150 searches picked at
+random.
 
 - **Up and down** move the highlight, **left and right** between the icon and the search box;
   **Enter** (or A) chooses what it is on.
@@ -31,7 +32,7 @@ search box searches for penguins again, one of 150 searches picked at random.
   pauses and goes on when you open PengTube again.
 - **Backspace** or **Esc** (or B) closes PengTube. It opens again as you left it.
 
-The search and the switch are kept in `libpengtube-state.txt` beside the mod.
+The switch is kept in `libpengtube-state.txt` beside the mod.
 
 ## Your own icon, ring and name pill
 
