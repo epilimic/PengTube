@@ -42,11 +42,6 @@ The mod is the folder `target/PengTube`. Copy it into your mods folder.
 Its features and controls are in [mod/README.md](mod/README.md), the page the Mods page shows for
 PengTube.
 
-## Later
-
-- A PengVIn feature for phone apps, so any mod can add its own icon to the phone's home screen
-  without doing what PengTube does here by hand.
-
 ## Credits
 
 The idea of a YouTube app on the phone comes from
