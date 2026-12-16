@@ -90,6 +90,98 @@ fn play(
     stop: &Arc<AtomicBool>,
     children: &Arc<Mutex<Vec<Child>>>,
 ) -> Result<(), String> {
+    // A file on this computer plays as it is; anything else is looked up on YouTube.
+    let found = if std::path::Path::new(what).is_file() {
+        Some((what.to_string(), what.to_string()))
+    } else {
+        find(session, what, stop, children)?
+    };
+    let Some((title, url)) = found else {
+        return Ok(());
+    };
+    session.host.log(&format!("PengTube: playing {title}"));
+
+    // Only a stream from the web can drop and need reconnecting; ffmpeg refuses the options for
+    // a file.
+    let reconnect: &[&str] = if url.contains("://") {
+        &[
+            "-reconnect",
+            "1",
+            "-reconnect_streamed",
+            "1",
+            "-reconnect_delay_max",
+            "5",
+        ]
+    } else {
+        &[]
+    };
+    let ffmpeg = |args: &[&str]| -> Result<Child, String> {
+        Command::new("ffmpeg")
+            .args(["-nostdin", "-loglevel", "error"])
+            .args(reconnect)
+            .args(["-i", &url])
+            .args(args)
+            .arg("pipe:1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("ffmpeg: {e} (is ffmpeg installed?)"))
+    };
+    let scale = format!("fps={FPS},scale={}:{}", VIDEO.0, VIDEO.1);
+    let mut picture = ffmpeg(&["-an", "-vf", &scale, "-f", "rawvideo", "-pix_fmt", "rgba"])?;
+    let rate = RATE.to_string();
+    let channels = CHANNELS.to_string();
+    let mut sound = ffmpeg(&["-vn", "-ac", &channels, "-ar", &rate, "-f", "f32le"])?;
+    let frames = picture.stdout.take().ok_or("no picture")?;
+    let samples = sound.stdout.take().ok_or("no sound")?;
+    for child in [&mut picture, &mut sound] {
+        if let Some(err) = child.stderr.take() {
+            std::thread::spawn(move || {
+                let Some(session) = crate::session() else {
+                    return;
+                };
+                for line in BufReader::new(err).lines().map_while(Result::ok).take(20) {
+                    session.host.log(&format!("PengTube: ffmpeg: {line}"));
+                }
+            });
+        }
+    }
+    {
+        let mut all = children.lock().unwrap_or_else(|e| e.into_inner());
+        all.push(picture);
+        all.push(sound);
+    }
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
+
+    let clock = Arc::new(Clock {
+        written: AtomicU64::new(0),
+        stream: Mutex::new(None),
+        started: Mutex::new(None),
+    });
+    let (sound_clock, sound_stop) = (Arc::clone(&clock), Arc::clone(stop));
+    std::thread::Builder::new()
+        .name("pengtube-sound".into())
+        .spawn(move || {
+            if let Some(session) = crate::session() {
+                feed_sound(session, samples, &sound_clock, &sound_stop);
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    show_pictures(session, screen, frames, &clock, stop);
+    Ok(())
+}
+
+/// Looks `what` up with yt-dlp: a link, or words to search for. The video's title and stream, or
+/// `None` when PengTube closed first.
+fn find(
+    session: &Session,
+    what: &str,
+    stop: &AtomicBool,
+    children: &Mutex<Vec<Child>>,
+) -> Result<Option<(String, String)>, String> {
     let target = if what.contains("://") {
         what.to_string()
     } else {
@@ -145,7 +237,7 @@ fn play(
         status.map_or("not waited for".into(), |s| s.to_string())
     ));
     if stop.load(Ordering::Acquire) {
-        return Ok(());
+        return Ok(None);
     }
     if !status.is_some_and(|s| s.success()) {
         return Err("yt-dlp found nothing to play".into());
@@ -157,75 +249,7 @@ fn play(
         .filter(|l| l.starts_with("http"))
         .ok_or("yt-dlp gave no stream")?
         .to_string();
-    if stop.load(Ordering::Acquire) {
-        return Ok(());
-    }
-    session.host.log(&format!("PengTube: playing {title}"));
-
-    let ffmpeg = |args: &[&str]| -> Result<Child, String> {
-        Command::new("ffmpeg")
-            .args(["-nostdin", "-loglevel", "error"])
-            .args([
-                "-reconnect",
-                "1",
-                "-reconnect_streamed",
-                "1",
-                "-reconnect_delay_max",
-                "5",
-            ])
-            .args(["-i", &url])
-            .args(args)
-            .arg("pipe:1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("ffmpeg: {e} (is ffmpeg installed?)"))
-    };
-    let scale = format!("fps={FPS},scale={}:{}", VIDEO.0, VIDEO.1);
-    let mut picture = ffmpeg(&["-an", "-vf", &scale, "-f", "rawvideo", "-pix_fmt", "rgba"])?;
-    let rate = RATE.to_string();
-    let channels = CHANNELS.to_string();
-    let mut sound = ffmpeg(&["-vn", "-ac", &channels, "-ar", &rate, "-f", "f32le"])?;
-    let frames = picture.stdout.take().ok_or("no picture")?;
-    let samples = sound.stdout.take().ok_or("no sound")?;
-    for child in [&mut picture, &mut sound] {
-        if let Some(err) = child.stderr.take() {
-            std::thread::spawn(move || {
-                let Some(session) = crate::session() else {
-                    return;
-                };
-                for line in BufReader::new(err).lines().map_while(Result::ok).take(20) {
-                    session.host.log(&format!("PengTube: ffmpeg: {line}"));
-                }
-            });
-        }
-    }
-    {
-        let mut all = children.lock().unwrap_or_else(|e| e.into_inner());
-        all.push(picture);
-        all.push(sound);
-    }
-    if stop.load(Ordering::Acquire) {
-        return Ok(());
-    }
-
-    let clock = Arc::new(Clock {
-        written: AtomicU64::new(0),
-        stream: Mutex::new(None),
-        started: Mutex::new(None),
-    });
-    let (sound_clock, sound_stop) = (Arc::clone(&clock), Arc::clone(stop));
-    std::thread::Builder::new()
-        .name("pengtube-sound".into())
-        .spawn(move || {
-            if let Some(session) = crate::session() {
-                feed_sound(session, samples, &sound_clock, &sound_stop);
-            }
-        })
-        .map_err(|e| e.to_string())?;
-    show_pictures(session, screen, frames, &clock, stop);
-    Ok(())
+    Ok(Some((title, url)))
 }
 
 /// Copies the decoded sound into a mod audio stream, keeping [`AHEAD`] of it queued.
