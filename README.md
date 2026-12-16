@@ -4,21 +4,40 @@ A YouTube app for the title's in-game phone, as a [PengVIn](https://github.com/l
 
 **Status:** early. PengTube's icon shows on the phone's home screen; selecting it and pressing A (or Enter) opens it.
 
-## Build
+## Needs
+
+- PengVIn with mod ABI v1.4, which adds screens and programs for mods
+  ([lobomfz/PengVIn#2935](https://github.com/lobomfz/PengVIn/pull/2935)). On an older PengVIn,
+  PengTube loads but shows nothing on the phone.
+- [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) and `ffmpeg`, from your distribution's packages.
+  YouTube often breaks older `yt-dlp` releases, so keep it up to date.
+
+## Install
+
+1. Download `PengTube.tar.gz` from the
+   [latest release](https://github.com/epilimic/PengTube/releases/latest).
+2. In PengVIn's launcher, open the Mods page and press **Open folder**. That is your mods folder,
+   `~/.local/share/PengVIn/mods` unless you chose another.
+3. Extract the download there, so the folder `PengTube` sits in the mods folder:
+
+   ```bash
+   tar xzf ~/Downloads/PengTube.tar.gz -C ~/.local/share/PengVIn/mods
+   ```
+
+4. Back on the Mods page, make sure PengTube is on, then start the title.
+5. Open the phone and pick the PengTube icon after the last app.
+
+To update, extract the new release over the old one. Your settings are kept.
+
+PengTube's log is `.pengvin/logs/PengTube.log` in the mods folder.
+
+## Build from source
 
 ```bash
 ./package.sh
 ```
 
-The mod is the folder `target/PengTube`. Copy it into your PengVIn Mods folder.
-
-## Needs
-
-PengVIn with mod ABI v1.3, which adds screens and programs for mods (not yet merged: it builds on
-PengVIn's new mod loader). PengTube's log is `.pengvin/logs/PengTube.log` in the Mods folder.
-
-[`yt-dlp`](https://github.com/yt-dlp/yt-dlp) and `ffmpeg`, from your distribution's
-packages.
+The mod is the folder `target/PengTube`. Copy it into your mods folder.
 
 ## Using it
 
