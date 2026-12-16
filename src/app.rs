@@ -209,13 +209,24 @@ pub fn closed(session: &Session) {
     };
     {
         let mut playing = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(player) = &playing.player {
+        let what = if let Some(player) = &playing.player {
             player.shown.store(false, Ordering::Release);
-            if !background && !player.paused.load(Ordering::Acquire) {
+            if player.paused.load(Ordering::Acquire) {
+                "the video was paused already"
+            } else if background {
+                "the video plays on"
+            } else {
                 player.paused.store(true, Ordering::Release);
                 playing.paused_by_closing = true;
+                "the video pauses"
             }
-        }
+        } else {
+            "nothing plays"
+        };
+        session.host.log(&format!(
+            "PengTube: background play is {}; {what}",
+            if background { "on" } else { "off" }
+        ));
     }
     let (x, y) = ui::VIDEO_AT;
     let (width, height) = ui::VIDEO;
