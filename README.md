@@ -39,7 +39,7 @@ again.
   pauses and goes on when you open PengTube again.
 - **Backspace** or **Esc** (or B) closes PengTube. It opens again as you left it.
 
-The switch is kept in `libpengtube-state.txt` beside the mod.
+The switch is kept in `.pengvin/data/PengTube/state.txt` in the Mods folder.
 
 ## Your own icon, ring and name pill
 
