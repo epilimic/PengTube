@@ -1,5 +1,0 @@
-name = "PengTube"
-version = "@VERSION@"
-description = "Watch YouTube on the in-game phone."
-library = "pengtube.so"
-enabled = true
