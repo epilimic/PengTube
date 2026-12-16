@@ -7,8 +7,9 @@
 mod home;
 
 use std::ffi::c_char;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use pengvin_mod::Install;
 use pengvin_mod::session::{Init, Listeners, ScreenWatcher, Session};
@@ -85,6 +86,7 @@ unsafe extern "C" fn on_read(_user: usize, screen: u64, rgba: *const u8, len: us
     };
     // SAFETY: PengVIn lends the read's pixels for this call.
     let read = unsafe { std::slice::from_raw_parts(rgba, len) };
+    note(session, screen, read);
     let watcher = WATCHER.load(Ordering::Acquire);
     let (x, y, width, height) = home::ICON_AREA;
     if home::is_home(read) {
@@ -102,6 +104,33 @@ unsafe extern "C" fn on_read(_user: usize, screen: u64, rgba: *const u8, len: us
             .screens
             .paint(watcher, screen, (x, y, width, height), &[]);
         PAINTED.store(0, Ordering::Release);
+    }
+}
+
+/// Logs the colour at the home screen's mark the first time each screen is read, and every 5 s
+/// after, for at most 8 screens: what tells the home screen apart, while that is being tuned.
+fn note(session: &Session, screen: u64, read: &[u8]) {
+    static SEEN: Mutex<Vec<(u64, Instant)>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let due = match seen.iter().position(|(s, _)| *s == screen) {
+        Some(i) if now.duration_since(seen[i].1) >= Duration::from_secs(5) => {
+            seen[i].1 = now;
+            true
+        }
+        Some(_) => false,
+        None if seen.len() < 8 => {
+            seen.push((screen, now));
+            true
+        }
+        None => false,
+    };
+    if due {
+        let [r, g, b, _] = home::mark(read).unwrap_or_default();
+        let home = home::is_home(read);
+        session.host.log(&format!(
+            "PengTube: screen {screen:#x}: mark #{r:02x}{g:02x}{b:02x}, home {home}"
+        ));
     }
 }
 

@@ -33,6 +33,11 @@ fn at(read: &[u8], x: u32, y: u32) -> Option<[u8; 4]> {
     read.get(i..i + 4).map(|p| [p[0], p[1], p[2], p[3]])
 }
 
+/// The pixel at the home screen's mark, if the read covers it.
+pub fn mark(read: &[u8]) -> Option<[u8; 4]> {
+    at(read, HOME_MARK.0, HOME_MARK.1)
+}
+
 /// Whether the read region shows the home screen: a 5x5 patch around the mark has its colour.
 pub fn is_home(read: &[u8]) -> bool {
     let (mx, my) = HOME_MARK;
