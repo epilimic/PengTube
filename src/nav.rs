@@ -1,8 +1,8 @@
 //! Moving between the title's icons and PengTube's: the title's carousel ends at the last icon of
 //! its last row, and PengTube's icon becomes the next one; up is the only way back to the title's
-//! icons. Presses that move to, on or away from
-//! PengTube's icon are hidden from the title until they are let go, so its own selection stays
-//! where it was.
+//! icons, and accept opens PengTube until back closes it. Presses that move to, on or away from
+//! PengTube's icon, and every press while it is open, are hidden from the title until they are let
+//! go, so its own selection stays where it was.
 
 /// The presses PengTube looks at, from the pad or the keyboard.
 pub const UP: u8 = 1;
@@ -10,6 +10,7 @@ pub const DOWN: u8 = 2;
 pub const LEFT: u8 = 4;
 pub const RIGHT: u8 = 8;
 pub const ACCEPT: u8 = 16;
+pub const BACK: u8 = 32;
 const ALL: u8 = UP | DOWN | LEFT | RIGHT | ACCEPT;
 
 /// The pad and the keyboard each hold their own presses.
@@ -24,8 +25,9 @@ struct Source {
 
 /// What the player has selected on the phone's home screen.
 pub struct Nav {
-    /// Whether PengTube's icon is selected, in place of the title's.
+    /// Whether PengTube's icon is selected, in place of the title's, and whether PengTube is open.
     pub ours: bool,
+    pub open: bool,
     sources: [Source; 2],
 }
 
@@ -36,7 +38,8 @@ pub enum Moved {
     In,
     /// Away from PengTube's icon by up, or 0 when the home screen went.
     Out(u8),
-    Accepted,
+    Opened,
+    Closed,
 }
 
 impl Nav {
@@ -44,6 +47,7 @@ impl Nav {
         let none = Source { held: 0, hidden: 0 };
         Nav {
             ours: false,
+            open: false,
             sources: [none; 2],
         }
     }
@@ -62,22 +66,30 @@ impl Nav {
         let mut moved = Moved::No;
         if !home && self.ours {
             self.ours = false;
+            self.open = false;
             moved = Moved::Out(0);
         }
         let s = &mut self.sources[source];
         let pressed = down & !s.held;
         s.held = down;
-        for press in [UP, DOWN, LEFT, RIGHT, ACCEPT] {
+        for press in [UP, DOWN, LEFT, RIGHT, ACCEPT, BACK] {
             if pressed & press == 0 {
                 continue;
             }
-            if self.ours {
+            if self.open {
+                s.hidden |= press;
+                if press == BACK {
+                    self.open = false;
+                    moved = Moved::Closed;
+                }
+            } else if self.ours && press != BACK {
                 s.hidden |= press;
                 if press == UP {
                     self.ours = false;
                     moved = Moved::Out(press);
                 } else if press == ACCEPT {
-                    moved = Moved::Accepted;
+                    self.open = true;
+                    moved = Moved::Opened;
                 }
             } else if home && enters(press, title, last) {
                 self.ours = true;
@@ -85,7 +97,9 @@ impl Nav {
                 moved = Moved::In;
             }
         }
-        if self.ours {
+        if self.open {
+            s.hidden |= down & (ALL | BACK);
+        } else if self.ours {
             s.hidden |= down & ALL;
         }
         s.hidden &= down;
@@ -205,7 +219,7 @@ mod tests {
                 true,
                 ACCEPT,
                 Some(LAST),
-                (ACCEPT, Moved::Accepted),
+                (ACCEPT, Moved::Opened),
                 true,
             ),
         ];
@@ -235,6 +249,32 @@ mod tests {
     }
 
     #[test]
+    fn while_pengtube_is_open_every_press_is_its_own_and_back_closes_it() {
+        let cases = [
+            ("up", UP, (UP, Moved::No), true),
+            ("down", DOWN, (DOWN, Moved::No), true),
+            ("left", LEFT, (LEFT, Moved::No), true),
+            ("accept", ACCEPT, (ACCEPT, Moved::No), true),
+            ("back", BACK, (BACK, Moved::Closed), false),
+        ];
+        for (name, press, want, open) in cases {
+            let mut nav = Nav::new();
+            nav.ours = true;
+            nav.open = true;
+            assert_eq!(tap(&mut nav, press, Some(LAST)), want, "{name}");
+            assert_eq!(nav.open, open, "{name}: open after");
+            assert!(nav.ours, "{name}: PengTube's icon stays selected");
+        }
+        let mut nav = Nav::new();
+        nav.ours = true;
+        assert_eq!(
+            tap(&mut nav, BACK, Some(LAST)),
+            (0, Moved::No),
+            "back on the icon is the title's"
+        );
+    }
+
+    #[test]
     fn leaving_the_home_screen_gives_the_selection_back() {
         let mut nav = Nav {
             ours: true,
@@ -246,6 +286,14 @@ mod tests {
             "off the home screen presses are the title's"
         );
         assert!(!nav.ours);
+        let mut open = Nav::new();
+        open.ours = true;
+        open.open = true;
+        assert_eq!(
+            open.poll(PAD, 0, Some(LAST), LAST, false),
+            (0, Moved::Out(0))
+        );
+        assert!(!open.open, "the home screen going closes PengTube");
         assert_eq!(
             nav.poll(KEYBOARD, DOWN, Some(LAST), LAST, false),
             (0, Moved::No),
