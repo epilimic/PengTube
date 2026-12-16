@@ -5,6 +5,10 @@ title.
 
 Open the phone, pick the PengTube icon after the last app, and press A or Enter.
 
+## Needs
+
+`yt-dlp` and `ffmpeg`, from your system's packages.
+
 ## Features
 
 - **Search YouTube** right from the phone, with thumbnails.
@@ -18,7 +22,7 @@ Open the phone, pick the PengTube icon after the last app, and press A or Enter.
 
 ## Controls
 
-| Keyboard | Controller | |
+| Keyboard | Controller | Action |
 | --- | --- | --- |
 | Arrows | D-pad | Move around; hold up or down to scroll |
 | Enter | A | Choose, or send a search |
@@ -28,17 +32,6 @@ Open the phone, pick the PengTube icon after the last app, and press A or Enter.
 
 Typing a search needs a keyboard.
 
-## Make it yours
+## Credits
 
-Put any of these pictures in the PengTube folder:
-
-| File | What it changes |
-| --- | --- |
-| `pengtube.png` | The icon, fitted to 75×85 |
-| `pengtube-ring.png` | The ring around the selected icon, 91×101 |
-| `pengtube-pill.png` | The name under the selected icon, and the top of PengTube's screen |
-| `pengtube-app.png` | PengTube's background, 512×1024; the video sits at the top, from y 172 |
-
-## Needs
-
-`yt-dlp` and `ffmpeg`, from your system's packages.
+Made by ę.
