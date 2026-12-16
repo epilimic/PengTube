@@ -30,4 +30,4 @@ Typing a search needs a keyboard.
 
 ## Credits
 
-Made by ę.
+ę
