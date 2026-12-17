@@ -26,6 +26,8 @@ pub static VIDEO: AtomicU64 = AtomicU64::new(0);
 /// Whether the screen shows, and whether the search box takes typing.
 pub static SHOWN: AtomicBool = AtomicBool::new(false);
 pub static TYPING: AtomicBool = AtomicBool::new(false);
+/// Whether PengTube holds the host's input focus, which keeps other mods' hotkeys off the keys.
+static HOLDING: AtomicBool = AtomicBool::new(false);
 /// Whether the volume is taken, so holding left or right goes on turning it.
 pub static SLIDING: AtomicBool = AtomicBool::new(false);
 /// Counts searches, so that results of one since replaced are dropped.
@@ -227,6 +229,7 @@ pub fn closed(session: &Host) {
     SHOWN.store(false, Ordering::Release);
     TYPING.store(false, Ordering::Release);
     SLIDING.store(false, Ordering::Release);
+    hold_keys(session);
     let background = {
         let mut guard = lock();
         let Some(app) = guard.as_mut() else {
@@ -286,6 +289,7 @@ pub fn pressed(session: &Host, presses: u8) -> bool {
             close |= act(app, |app| app.press(press));
         }
     }
+    hold_keys(session);
     redraw(session, app);
     close
 }
@@ -309,8 +313,27 @@ pub fn keys(session: &Host, keys: &[u8], shift: bool, typing: bool) {
         changed = true;
     }
     if changed {
+        hold_keys(session);
         redraw(session, app);
     }
+}
+
+/// While the search box takes typing, PengTube holds the keys so other mods' hotkeys don't fire
+/// as it is typed in; it lets them go after. Asked again on the next press if another mod held
+/// them.
+fn hold_keys(session: &Host) {
+    let typing = TYPING.load(Ordering::Acquire);
+    let Some(hold) = focus_change(typing, HOLDING.load(Ordering::Acquire)) else {
+        return;
+    };
+    let held = session.input().focus(hold) && hold;
+    HOLDING.store(held, Ordering::Release);
+}
+
+/// Whether to take (`Some(true)`) or let go (`Some(false)`) of the keys, typing or not, holding
+/// them or not; `None` when nothing changes.
+fn focus_change(typing: bool, holding: bool) -> Option<bool> {
+    (typing != holding).then_some(typing)
 }
 
 /// Carries out what a press asked for. Whether PengTube closes.
@@ -492,6 +515,18 @@ fn thumbnails(session: &Host, ids: &[String], start: usize, current: impl Fn() -
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_keys_are_held_while_typing_and_let_go_after() {
+        let cases = [
+            ("typing starts", true, false, Some(true)),
+            ("typing goes on", true, true, None),
+            ("typing ends", false, true, Some(false)),
+            ("not typing", false, false, None),
+        ];
+        for (name, typing, holding, want) in cases {
+            assert_eq!(focus_change(typing, holding), want, "{name}");
+        }
+    }
     #[test]
     fn the_penguin_button_shows_every_search_once_before_any_again() {
         let mut deck = Deck::new(7);
