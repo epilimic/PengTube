@@ -7,14 +7,14 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pengvin_mod::{Host, LogLevel};
 
 use crate::ui::{RED, SCREEN, VIDEO, VIDEO_AT};
-use crate::{home, launch};
+use crate::{home, launch, loading};
 
 /// Frames a second.
 const FPS: u32 = 30;
@@ -356,8 +356,52 @@ fn show_pictures(
         }
     };
     let clear = || session.screens().paint(screen, 0, (0, 0, 1, 1), &[]);
+    // Until the first frame shows, the video's place shows PengTube loading it.
+    let mut spinner = loading::Spinner::new(begun);
+    let mut spun = false;
+    let mut spun_turned = Vec::new();
+    let mut started = false;
+    let mut spin = |started: bool| {
+        if started {
+            return;
+        }
+        if !flags.shown.load(Ordering::Acquire) {
+            if spun {
+                clear();
+                spun = false;
+            }
+            return;
+        }
+        let Some(frame) = spinner.next(Instant::now()) else {
+            return;
+        };
+        if flags.turned() {
+            turn_to_fill(frame, VIDEO, &mut spun_turned);
+            let rect = (0, 0, SCREEN.0, SCREEN.1);
+            session
+                .screens()
+                .paint_when(screen, 0, rect, &spun_turned, 0, &when, home::NEEDED);
+        } else {
+            let rect = (VIDEO_AT.0, VIDEO_AT.1, VIDEO.0, VIDEO.1);
+            session
+                .screens()
+                .paint_when(screen, 0, rect, frame, 0, &when, home::NEEDED);
+        }
+        spun = true;
+    };
     while !flags.stopped() {
-        let Ok(frame) = from.recv() else {
+        let frame = loop {
+            if started {
+                break from.recv().ok();
+            }
+            match from.recv_timeout(loading::EVERY) {
+                Ok(frame) => break Some(frame),
+                Err(RecvTimeoutError::Disconnected) => break None,
+                Err(RecvTimeoutError::Timeout) if flags.stopped() => break None,
+                Err(RecvTimeoutError::Timeout) => spin(false),
+            }
+        };
+        let Some(frame) = frame else {
             break;
         };
         let due = index as f64 / f64::from(FPS);
@@ -376,6 +420,7 @@ fn show_pictures(
                     paint(frame, *due, turn);
                     *was = turn;
                 }
+                spin(started);
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             }
@@ -387,6 +432,7 @@ fn show_pictures(
             if now >= due {
                 break;
             }
+            spin(started);
             std::thread::sleep(Duration::from_secs_f64((due - now).clamp(0.001, 0.01)));
         }
         let late = heard(session, clock).is_some_and(|now| now - due > 2.0 / f64::from(FPS));
@@ -396,6 +442,7 @@ fn show_pictures(
             paint(&frame, due, turn);
             last = Some((frame, due, turn));
             painted = true;
+            started = true;
         } else if !shown && painted {
             clear();
             painted = false;

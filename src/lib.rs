@@ -11,6 +11,7 @@ mod draw;
 mod feed;
 mod home;
 mod launch;
+mod loading;
 mod marquee;
 mod nav;
 mod player;
