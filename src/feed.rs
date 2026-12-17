@@ -7,12 +7,16 @@ use crate::art::Art;
 use crate::launch;
 use crate::ui::{Entry, THUMB};
 
-/// How many videos a search shows.
-const FOUND: usize = 20;
+/// How many more videos the feed asks for each time: the first when searching, then more as the
+/// highlight nears its end.
+pub const PAGE: usize = 20;
+/// The most videos a search shows: yt-dlp lists a search from its start each time, so each page
+/// takes longer than the one before.
+pub const MOST: usize = 100;
 
-/// What `query` finds on YouTube, without thumbnails yet.
-pub fn search(query: &str) -> Result<Vec<Entry>, String> {
-    let target = format!("ytsearch{FOUND}:{query}");
+/// The first `count` videos `query` finds on YouTube, without thumbnails yet.
+pub fn search(query: &str, count: usize) -> Result<Vec<Entry>, String> {
+    let target = format!("ytsearch{count}:{query}");
     let args = [
         "--flat-playlist",
         "--no-warnings",

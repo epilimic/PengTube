@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::art::Art;
 use crate::draw::{self, Rect};
+use crate::feed;
 use crate::nav;
 
 /// The phone's screen.
@@ -53,6 +54,8 @@ pub const VIDEO_AT: (u32, u32) = (0, 172);
 /// The feed starts under the title, or under the video while one plays.
 const FEED_TOP: f32 = 172.0;
 const ROW: f32 = 124.0;
+/// The feed asks for more once the highlight or the video playing is this many rows from its end.
+const NEAR: usize = 5;
 /// A thumbnail's size on the screen: 16:9 as the phone shows it.
 pub const THUMB: (u32, u32) = (176, 112);
 /// The longest search.
@@ -113,6 +116,14 @@ pub struct App {
     pub entries: Vec<Entry>,
     /// Shown in the feed's place: that a search is under way, or found nothing.
     pub note: Option<String>,
+    /// What the feed's videos were searched for.
+    pub searched: String,
+    /// How many videos the feed's search has asked for.
+    asked: usize,
+    /// More videos are being fetched; a row under the feed says so.
+    pub loading: bool,
+    /// The search has no more to show.
+    ended: bool,
     /// The id and title of the video playing, or paused.
     pub playing: Option<String>,
     pub title: Option<String>,
@@ -132,6 +143,10 @@ impl App {
             top: 0,
             entries: Vec::new(),
             note: None,
+            searched: String::new(),
+            asked: 0,
+            loading: false,
+            ended: true,
             playing: None,
             title: None,
             paused: false,
@@ -172,6 +187,9 @@ impl App {
     /// A new search's results: the highlight goes to the first.
     pub fn found(&mut self, entries: Vec<Entry>) {
         self.note = entries.is_empty().then(|| "Nothing found".to_string());
+        self.asked = feed::PAGE;
+        self.loading = false;
+        self.ended = entries.len() < feed::PAGE;
         self.entries = entries;
         self.top = 0;
         // The penguin button keeps the highlight, so it can be pressed again for another search.
@@ -182,6 +200,43 @@ impl App {
         } else {
             FIRST_ROW
         };
+    }
+
+    /// How many videos to ask the search for, when the highlight or the video playing is near the
+    /// feed's end and it has more: the feed then says it is loading until [`App::more`].
+    pub fn ask_more(&mut self) -> Option<usize> {
+        let near = |row: usize| row + NEAR >= self.entries.len();
+        let highlighted = self.spot.checked_sub(FIRST_ROW);
+        let playing = self
+            .playing
+            .as_ref()
+            .and_then(|id| self.entries.iter().position(|e| &e.id == id));
+        let wanted = highlighted.is_some_and(near) || playing.is_some_and(near);
+        if !wanted || self.loading || self.ended || self.note.is_some() {
+            return None;
+        }
+        self.loading = true;
+        self.asked += feed::PAGE;
+        Some(self.asked)
+    }
+
+    /// The videos a search found when asked for more: those not in the feed yet go under it, and
+    /// the highlight and what shows stay. The feed's indexes of the new ones.
+    pub fn more(&mut self, found: Vec<Entry>) -> std::ops::Range<usize> {
+        let start = self.entries.len();
+        let had: std::collections::HashSet<String> =
+            self.entries.iter().map(|e| e.id.clone()).collect();
+        self.entries
+            .extend(found.into_iter().filter(|e| !had.contains(&e.id)));
+        self.loading = false;
+        self.ended = self.entries.len() == start || self.asked >= feed::MOST;
+        start..self.entries.len()
+    }
+
+    /// Asking for more failed: the feed stays as it is, and stops asking.
+    pub fn no_more(&mut self) {
+        self.loading = false;
+        self.ended = true;
     }
 
     /// The video at the feed's `index` plays.
@@ -487,6 +542,20 @@ impl App {
                 draw::outline(canvas, rect, 12.0, 3.0, WHITE);
             }
         }
+        if self.loading {
+            let y = top + self.entries.len().saturating_sub(self.top) as f32 * ROW;
+            let (size, words) = (19.0, "Loading…");
+            let x = (SCREEN.0 as f32 - draw::width(draw::regular(), size, words)) / 2.0;
+            draw::text(
+                canvas,
+                draw::regular(),
+                size,
+                words,
+                (x, y + 40.0),
+                GREY,
+                clip,
+            );
+        }
     }
 }
 
@@ -755,6 +824,101 @@ mod tests {
     }
 
     #[test]
+    fn the_feed_asks_for_more_only_near_its_end_and_once_at_a_time() {
+        let full = feed::PAGE;
+        let cases = [
+            ("highlight far from the end", full, FIRST_ROW, None, None),
+            (
+                "highlight near the end",
+                full,
+                FIRST_ROW + full - NEAR,
+                None,
+                Some(2 * full),
+            ),
+            (
+                "video playing near the end",
+                full,
+                SEARCH_SPOT,
+                Some(full - 1),
+                Some(2 * full),
+            ),
+            (
+                "a search that found less than a page",
+                full - 1,
+                FIRST_ROW + full - 2,
+                None,
+                None,
+            ),
+        ];
+        for (name, rows, spot, playing, want) in cases {
+            let mut app = app_with(rows);
+            if let Some(index) = playing {
+                app.play(index);
+            }
+            app.spot = spot;
+            assert_eq!(app.ask_more(), want, "{name}");
+            assert_eq!(app.loading, want.is_some(), "{name}: says it is loading");
+            assert_eq!(app.ask_more(), None, "{name}: not again while loading");
+        }
+    }
+
+    #[test]
+    fn more_videos_go_under_the_feed_and_the_highlight_and_scroll_stay() {
+        let mut app = app_with(feed::PAGE);
+        for _ in 0..feed::PAGE {
+            app.press(nav::DOWN);
+        }
+        let (spot, top) = (app.spot, app.top);
+        assert!(top > 0, "scrolled");
+        assert!(app.ask_more().is_some());
+        let found: Vec<Entry> = (0..2 * feed::PAGE).map(|n| entry(&n.to_string())).collect();
+        let added = app.more(found);
+        assert_eq!(
+            added,
+            feed::PAGE..2 * feed::PAGE,
+            "only the new ones are added"
+        );
+        assert_eq!((app.spot, app.top, app.loading), (spot, top, false));
+        app.press(nav::DOWN);
+        assert_eq!(app.spot, spot + 1, "the highlight goes on into them");
+    }
+
+    #[test]
+    fn the_feed_stops_asking_at_its_most_when_nothing_new_comes_or_asking_fails() {
+        let page = |from: usize| {
+            (from..from + feed::PAGE)
+                .map(|n| entry(&n.to_string()))
+                .collect()
+        };
+        let at_end = |app: &mut App| app.spot = FIRST_ROW + app.entries.len() - 1;
+        let mut app = app_with(feed::PAGE);
+        let mut pages = 1;
+        for _ in 0..feed::MOST {
+            at_end(&mut app);
+            let Some(count) = app.ask_more() else { break };
+            app.more(page(app.entries.len()));
+            pages += 1;
+            assert_eq!(count, pages * feed::PAGE);
+        }
+        assert_eq!(app.entries.len(), feed::MOST, "stops at the most");
+        let mut app = app_with(feed::PAGE);
+        at_end(&mut app);
+        app.ask_more();
+        assert!(app.more(page(0)).is_empty());
+        at_end(&mut app);
+        assert_eq!(app.ask_more(), None, "nothing new came");
+        let mut app = app_with(feed::PAGE);
+        at_end(&mut app);
+        app.ask_more();
+        app.no_more();
+        assert_eq!(
+            (app.loading, app.ask_more()),
+            (false, None),
+            "asking failed"
+        );
+    }
+
+    #[test]
     fn the_feed_scrolls_to_keep_the_highlight_shown() {
         let mut app = app_with(30);
         let shown = app.rows_shown();
@@ -976,6 +1140,14 @@ mod tests {
         let still = app.draw(&backdrop, None, None);
         app.play(0);
         let playing = app.draw(&backdrop, None, None);
+        let mut short = app_with(2);
+        let done = short.draw(&backdrop, None, None);
+        short.loading = true;
+        let loading = short.draw(&backdrop, None, None);
+        assert!(
+            done.rgba != loading.rgba,
+            "a row under the feed says more are loading"
+        );
         assert_eq!(still.rgba.len(), (SCREEN.0 * SCREEN.1 * 4) as usize);
         assert_ne!(still.rgba, playing.rgba, "the feed moves under the video");
         let penguins = penguins();

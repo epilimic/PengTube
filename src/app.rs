@@ -334,6 +334,9 @@ fn act(app: &mut App, press: impl FnOnce(&mut App) -> Action) -> bool {
         }
         Action::Close => return true,
     }
+    if let Some(count) = app.ask_more() {
+        more(app.searched.clone(), count);
+    }
     false
 }
 
@@ -359,12 +362,13 @@ fn search(app: &mut App, query: String) {
     let this = SEARCHES.fetch_add(1, Ordering::AcqRel) + 1;
     app.found(Vec::new());
     app.note = Some("Searching…".to_string());
+    app.searched = query.clone();
     std::thread::spawn(move || {
         let Some(session) = crate::session() else {
             return;
         };
         let current = || SEARCHES.load(Ordering::Acquire) == this;
-        let found = feed::search(&query);
+        let found = feed::search(&query, feed::PAGE);
         let ids: Vec<String> = {
             let mut guard = lock();
             let Some(app) = guard.as_mut() else {
@@ -387,7 +391,21 @@ fn search(app: &mut App, query: String) {
         if ids.is_empty() {
             return;
         }
-        let shown = feed::thumbnails(&ids, |index, thumb| {
+        thumbnails(session, &ids, 0, current);
+    });
+}
+
+/// Asks `query`'s search for its first `count` videos, puts those the feed lacks under it, and
+/// fills in their thumbnails as they come. A new search meanwhile drops them.
+fn more(query: String, count: usize) {
+    let this = SEARCHES.load(Ordering::Acquire);
+    std::thread::spawn(move || {
+        let Some(session) = crate::session() else {
+            return;
+        };
+        let current = || SEARCHES.load(Ordering::Acquire) == this;
+        let found = feed::search(&query, count);
+        let (start, ids): (usize, Vec<String>) = {
             let mut guard = lock();
             let Some(app) = guard.as_mut() else {
                 return;
@@ -395,15 +413,47 @@ fn search(app: &mut App, query: String) {
             if !current() {
                 return;
             }
-            if let Some(entry) = app.entries.get_mut(index) {
-                entry.thumb = thumb;
-            }
+            let added = match found {
+                Ok(entries) => app.more(entries),
+                Err(e) => {
+                    session.log(LogLevel::Info, &format!("PengTube: cannot find more: {e}"));
+                    app.no_more();
+                    redraw(session, app);
+                    return;
+                }
+            };
             redraw(session, app);
-        });
-        if let Err(e) = shown {
-            session.log(LogLevel::Info, &format!("PengTube: no thumbnails: {e}"));
+            let ids = app.entries[added.clone()]
+                .iter()
+                .map(|e| e.id.clone())
+                .collect();
+            (added.start, ids)
+        };
+        if !ids.is_empty() {
+            thumbnails(session, &ids, start, current);
         }
     });
+}
+
+/// Fetches the thumbnails of `ids`, the feed's from `start` on, putting each in as it comes while
+/// the search is `current`.
+fn thumbnails(session: &Host, ids: &[String], start: usize, current: impl Fn() -> bool) {
+    let shown = feed::thumbnails(ids, |index, thumb| {
+        let mut guard = lock();
+        let Some(app) = guard.as_mut() else {
+            return;
+        };
+        if !current() {
+            return;
+        }
+        if let Some(entry) = app.entries.get_mut(start + index) {
+            entry.thumb = thumb;
+        }
+        redraw(session, app);
+    });
+    if let Err(e) = shown {
+        session.log(LogLevel::Info, &format!("PengTube: no thumbnails: {e}"));
+    }
 }
 
 #[cfg(test)]
