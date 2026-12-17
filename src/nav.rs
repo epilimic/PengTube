@@ -21,11 +21,12 @@ const ALL: u8 = UP | DOWN | LEFT | RIGHT | ACCEPT;
 const OPEN_ONLY: u8 = BACK | PAUSE | TURN;
 
 /// Up or down held while PengTube is open presses again after [`HOLD_AFTER`], then every
-/// [`HOLD_EVERY`], so a list scrolls without pressing each row.
+/// [`HOLD_EVERY`], so a list scrolls without pressing each row. Left or right does too when it
+/// was first pressed on a slider.
 pub const HOLD_AFTER: Duration = Duration::from_millis(400);
 pub const HOLD_EVERY: Duration = Duration::from_millis(90);
 
-/// Up or down held, and when it presses again.
+/// The direction held, and when it presses again.
 #[derive(Clone, Copy)]
 pub struct Hold {
     press: u8,
@@ -40,13 +41,18 @@ impl Hold {
         }
     }
 
-    /// One poll at `now` with `down` held: up or down to press again, or 0. Both held together
-    /// press neither again.
-    pub fn poll(&mut self, down: u8, now: Instant) -> u8 {
-        let press = down & (UP | DOWN);
+    /// One poll at `now` with `down` held, `sideways` when left and right are on a slider: the
+    /// direction to press again, or 0. Up or down goes before left or right; two opposite
+    /// directions held together press neither again.
+    pub fn poll(&mut self, down: u8, now: Instant, sideways: bool) -> u8 {
+        let press = match down & (UP | DOWN) {
+            0 => down & (LEFT | RIGHT),
+            vertical => vertical,
+        };
         if press != self.press {
             self.press = press;
-            self.next = matches!(press, UP | DOWN).then(|| now + HOLD_AFTER);
+            let again = matches!(press, UP | DOWN) || sideways && matches!(press, LEFT | RIGHT);
+            self.next = again.then(|| now + HOLD_AFTER);
             return 0;
         }
         match self.next {
@@ -355,27 +361,59 @@ mod tests {
     }
 
     #[test]
-    fn up_or_down_held_presses_again_until_let_go() {
+    fn a_direction_held_presses_again_until_let_go_and_sideways_only_on_a_slider() {
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
         let (after, every) = (HOLD_AFTER.as_millis() as u64, HOLD_EVERY.as_millis() as u64);
+        // (name, held, ms, on a slider, pressed again)
         let steps = [
-            ("down pressed", DOWN, 0, 0),
-            ("held, not yet", DOWN, after - 1, 0),
-            ("held long enough", DOWN, after, DOWN),
-            ("again too soon", DOWN, after + every - 1, 0),
-            ("again", DOWN, after + every, DOWN),
-            ("up in its place starts over", UP, after + every + 1, 0),
-            ("up held long enough", UP, 2 * after + every + 1, UP),
-            ("both held", UP | DOWN, 3 * after, 0),
-            ("both held long", UP | DOWN, 5 * after, 0),
-            ("let go", 0, 6 * after, 0),
-            ("left held", LEFT, 7 * after, 0),
-            ("left held long", LEFT, 9 * after, 0),
+            ("down pressed", DOWN, 0, false, 0),
+            ("held, not yet", DOWN, after - 1, false, 0),
+            ("held long enough", DOWN, after, false, DOWN),
+            ("again too soon", DOWN, after + every - 1, false, 0),
+            ("again", DOWN, after + every, false, DOWN),
+            (
+                "up in its place starts over",
+                UP,
+                after + every + 1,
+                false,
+                0,
+            ),
+            ("up held long enough", UP, 2 * after + every + 1, false, UP),
+            ("both held", UP | DOWN, 3 * after, false, 0),
+            ("both held long", UP | DOWN, 5 * after, false, 0),
+            ("let go", 0, 6 * after, false, 0),
+            ("left held off a slider", LEFT, 7 * after, false, 0),
+            ("onto a slider, still not", LEFT, 9 * after, true, 0),
+            ("let go again", 0, 10 * after, true, 0),
+            ("right pressed on a slider", RIGHT, 11 * after, true, 0),
+            ("right held long enough", RIGHT, 12 * after, true, RIGHT),
+            ("left and right held", LEFT | RIGHT, 13 * after, true, 0),
+            (
+                "left and right held long",
+                LEFT | RIGHT,
+                15 * after,
+                true,
+                0,
+            ),
+            (
+                "down with right goes on as down",
+                DOWN | RIGHT,
+                16 * after,
+                false,
+                0,
+            ),
+            (
+                "down with right held long",
+                DOWN | RIGHT,
+                17 * after,
+                false,
+                DOWN,
+            ),
         ];
         let mut hold = Hold::new();
-        for (name, down, ms, want) in steps {
-            assert_eq!(hold.poll(down, at(ms)), want, "{name}");
+        for (name, down, ms, sideways, want) in steps {
+            assert_eq!(hold.poll(down, at(ms), sideways), want, "{name}");
         }
     }
 

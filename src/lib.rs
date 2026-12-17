@@ -388,7 +388,8 @@ fn poll(source: usize, down: u8) -> u8 {
     let open = phone.nav.open;
     let hold = &mut phone.holds[source];
     let again = if open {
-        hold.poll(down, std::time::Instant::now())
+        let sideways = app::SLIDING.load(Ordering::Acquire);
+        hold.poll(down, std::time::Instant::now(), sideways)
     } else {
         *hold = nav::Hold::new();
         0

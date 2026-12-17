@@ -26,6 +26,8 @@ pub static VIDEO: AtomicU64 = AtomicU64::new(0);
 /// Whether the screen shows, and whether the search box takes typing.
 pub static SHOWN: AtomicBool = AtomicBool::new(false);
 pub static TYPING: AtomicBool = AtomicBool::new(false);
+/// Whether left and right turn the volume, so holding them goes on turning it.
+pub static SLIDING: AtomicBool = AtomicBool::new(false);
 /// Counts searches, so that results of one since replaced are dropped.
 static SEARCHES: AtomicU64 = AtomicU64::new(0);
 
@@ -313,6 +315,7 @@ pub fn keys(session: &Host, keys: &[u8], shift: bool, typing: bool) {
 fn act(app: &mut App, press: impl FnOnce(&mut App) -> Action) -> bool {
     let action = press(app);
     TYPING.store(app.typing.is_some(), Ordering::Release);
+    SLIDING.store(app.sliding(), Ordering::Release);
     match action {
         Action::None | Action::Redraw => {}
         Action::Search(query) => search(app, query),

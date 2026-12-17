@@ -275,6 +275,11 @@ impl App {
         (at + 1 < self.entries.len()).then_some(at + 1)
     }
 
+    /// Whether left and right turn the volume.
+    pub fn sliding(&self) -> bool {
+        self.typing.is_none() && !self.turned && self.spot == VOLUME_SPOT
+    }
+
     /// Pause or turn what plays, from the keyboard or the controller; `None` for any other press,
     /// or with nothing playing.
     fn control(&mut self, press: u8) -> Option<Action> {
@@ -906,6 +911,38 @@ mod tests {
         app.play(2);
         app.autoplay = false;
         assert_eq!(app.after("2"), None, "not with autoplay off");
+    }
+
+    #[test]
+    fn left_and_right_hold_on_the_volume_only_where_they_turn_it() {
+        type Set = fn(&mut App);
+        let cases: [(&str, usize, Set, bool); 4] = [
+            ("on the volume", VOLUME_SPOT, |_| {}, true),
+            ("on autoplay", AUTOPLAY_SPOT, |_| {}, false),
+            (
+                "typing",
+                VOLUME_SPOT,
+                |app| app.typing = Some(String::new()),
+                false,
+            ),
+            (
+                "full screen",
+                VOLUME_SPOT,
+                |app| {
+                    app.play(0);
+                    app.turned = true;
+                },
+                false,
+            ),
+        ];
+        for (name, spot, set, want) in cases {
+            let mut app = app_with(3);
+            set(&mut app);
+            app.spot = spot;
+            assert_eq!(app.sliding(), want, "{name}");
+            let turned = matches!(app.press(nav::LEFT), Action::Volume(_));
+            assert_eq!(turned, want, "{name}: left turns the volume");
+        }
     }
 
     #[test]
