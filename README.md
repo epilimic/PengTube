@@ -1,59 +1,40 @@
 # PengTube
 
-A YouTube app for the in-game phone, as a native PengVIn mod.
+YouTube on your in-game phone. Watch some penguins or search for anything you want! Just whip out your phone and open the PengTube app.
 
 ## Needs
 
-- PengVIn with mod ABI v1.4, which adds screens and programs for mods
-  (2935). On an older PengVIn,
-  PengTube loads but shows nothing on the phone.
-- [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) and `ffmpeg`, from your distribution's packages.
-  YouTube often breaks older `yt-dlp` releases, so keep it up to date.
-- To paste links into the search box: `wl-clipboard` on Wayland, or `xclip` or `xsel` on X11.
+`yt-dlp` and `ffmpeg`, from your system's packages. To paste links, `wl-clipboard` (Wayland) or `xclip` or `xsel` (X11).
 
-## Install
+## Features
 
-1. Download `PengTube.tar.gz` from the
-   [latest release](https://github.com/epilimic/PengTube/releases/latest).
-2. In PengVIn's launcher, open the Mods page and press **Open folder**. That is your mods folder,
-   `~/.local/share/PengVIn/mods` unless you chose another.
-3. Extract the download there, so the folder `PengTube` sits in the mods folder:
+- **Search YouTube** right from the phone, with thumbnails.
+- **Paste any YouTube link** into the search box with Ctrl+V: a video (watch, youtu.be, Shorts, live, embed) plays straight away; a playlist, mix, album or channel (@handle, /c/, /user/, /channel/) fills the feed. YouTube Music links work too, and so do a playlist's or channel's id on its own.
+- **Penguin button**: the penguin icon beside the search box, performs a random penguin search.
+- **Autoplay**: when a video ends, the next one starts. Switch it off at the top.
+- **Play in BG**: switch it on at the top, then put the phone away and keep listening.
+- **Volume**: choose the slider at the top to adjust.
+- **Video controls**: pause/play, scrub << or >> by 10 sec, play next.
+- **Full screen**: turn the video sideways to fill the whole phone.
+- **Now playing**: the video's title scrolls under the search box.
+- PengTube opens just as you left it.
 
-   ```bash
-   tar xzf ~/Downloads/PengTube.tar.gz -C ~/.local/share/PengVIn/mods
-   ```
+## Controls
 
-4. Back on the Mods page, make sure PengTube is on, then start the title.
-5. Open the phone and pick the PengTube icon after the last app.
+| Keyboard | Controller | Action |
+| --- | --- | --- |
+| Arrows | D-pad | Navigation |
+| Enter | A | Select |
+| Space | X | Pause or play |
+| R | Y | Full screen, and back |
+| Esc or Backspace | B | Back, leave the search box, or close PengTube |
+| Ctrl+V | | Paste into the search box |
+| Ctrl+Backspace | | Clear the search box |
 
-To update, extract the new release over the old one. Your settings are kept.
-
-PengTube's log is `.pengvin/logs/PengTube.log` in the mods folder.
-
-## Build from source
-
-```bash
-./package.sh
-```
-
-The mod is the folder `target/PengTube`. Copy it into your mods folder.
-
-## Using it
-
-Its features and controls are in [mod/README.md](mod/README.md), the page the Mods page shows for
-PengTube.
+Typing a search needs a keyboard.
 
 ## Credits
 
-The idea of a YouTube app on the phone comes from
-[scorpion-youtube-phone](https://github.com/therealencryptedstudios/scorpion-youtube-phone) by
-therealencryptedstudios, written for another runner. PengTube is written from scratch for PengVIn.
-
-The text is drawn in DejaVu Sans, under the Bitstream Vera licence in
-[fonts/LICENSE](fonts/LICENSE).
+ę
 
 The penguin in the icon is Tux, by Larry Ewing (lewing@isc.tamu.edu) with The GIMP.
-
-## Licence
-
-GPL-3.0-or-later, like PengVIn. See [LICENSE](LICENSE).

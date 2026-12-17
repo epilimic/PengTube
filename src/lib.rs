@@ -585,6 +585,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mod_toml_carries_the_crate_s_version() {
+        let line = format!("version = \"{}\"", env!("CARGO_PKG_VERSION"));
+        assert!(include_str!("../mod.toml").lines().any(|l| l == line), "mod.toml must say {line}");
+    }
+
+    #[test]
     fn while_steering_the_pad_s_sideways_are_pengtube_s_alone() {
         let (a, left, right) = (0x4, 0x100, 0x200);
         let cases = [

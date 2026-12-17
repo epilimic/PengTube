@@ -12,7 +12,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 fontdue = "0.9.5"
-pengvin-mod = { git = "https://github.com/lobomfz/PengVIn", package = "pengvin-mod" }
+pengvin-mod = { path = "vendor/pengvin-mod" }
 png = "0.17"
 
 [profile.release]
