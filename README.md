@@ -51,6 +51,8 @@ therealencryptedstudios, written for another runner. PengTube is written from sc
 The text is drawn in DejaVu Sans, under the Bitstream Vera licence in
 [fonts/LICENSE](fonts/LICENSE).
 
+The penguin in the icon is Tux, by Larry Ewing (lewing@isc.tamu.edu) with The GIMP.
+
 ## Licence
 
 GPL-3.0-or-later, like PengVIn. See [LICENSE](LICENSE).

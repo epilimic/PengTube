@@ -32,3 +32,5 @@ Typing a search needs a keyboard.
 ## Credits
 
 ę
+
+The penguin in the icon is Tux, by Larry Ewing (lewing@isc.tamu.edu) with The GIMP.
