@@ -10,6 +10,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use pengvin_mod::screens::ScreenPoint;
 use pengvin_mod::{Host, LogLevel};
 
 use crate::ui::{RED, SCREEN, VIDEO, VIDEO_AT};
@@ -75,6 +76,8 @@ struct Flags {
     volume: Arc<AtomicU32>,
     position: Arc<AtomicU64>,
     found: Arc<Mutex<Option<Stream>>>,
+    /// The player's number, to paint while it is the newest.
+    painter: u64,
 }
 
 impl Flags {
@@ -88,6 +91,10 @@ impl Flags {
 
     fn turned(&self) -> bool {
         self.turned.load(Ordering::Acquire)
+    }
+
+    fn shown(&self) -> bool {
+        self.shown.load(Ordering::Acquire)
     }
 
     fn volume(&self) -> f32 {
@@ -129,6 +136,7 @@ impl Player {
             volume: Arc::clone(&player.volume),
             position: Arc::clone(&player.position),
             found: Arc::clone(&player.found),
+            painter: take_painting(),
         };
         let spawned = std::thread::Builder::new()
             .name("pengtube-player".into())
@@ -226,44 +234,46 @@ fn log_lines(name: &'static str, from: File, most: usize) -> std::thread::JoinHa
 
 /// Plays `video` until it ends or is stopped. Whether any of it played.
 fn play(session: &'static Host, screen: u64, video: Video, flags: &Flags) -> Result<bool, String> {
-    let found = match video.found {
-        Some(found) => found,
-        None => {
-            session.log(LogLevel::Info, &format!("PengTube: finding {}", video.what));
-            find(&video.what)?
+    let mut picture = Picture::new(session, screen, flags.painter);
+    let mut loading = Loading::new();
+    // Finding the video and starting ffmpeg take a moment, longer on a slow connection: they go
+    // on beside the loading picture, which shows from the start.
+    let (send, ready) = std::sync::mpsc::channel();
+    let side = (
+        video.what.clone(),
+        video.found.clone(),
+        video.from,
+        flags.clone(),
+    );
+    std::thread::Builder::new()
+        .name("pengtube-open".into())
+        .spawn(move || {
+            let (what, found, from, flags) = side;
+            let _ = send.send(open(session, &what, found, from, &flags));
+        })
+        .map_err(|e| e.to_string())?;
+    let opened = loop {
+        if flags.stopped() {
+            break Ok(None);
+        }
+        loading.show(&mut picture, flags);
+        match ready.recv_timeout(loading::EVERY) {
+            Ok(opened) => break opened,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break Err("the player stopped".to_string()),
         }
     };
-    *flags.found.lock().unwrap_or_else(|e| e.into_inner()) = Some(found.clone());
-    if flags.stopped() {
-        return Ok(false);
-    }
-    session.log(
-        LogLevel::Info,
-        &format!("PengTube: playing from {:.1}s", video.from),
-    );
-    let scale = format!("fps={FPS},scale={}:{}", VIDEO.0, VIDEO.1);
-    let (rate, channels) = (RATE.to_string(), CHANNELS.to_string());
-    let from = format!("{:.3}", video.from.max(0.0));
-    let online = found.address.starts_with("http");
-    let mut decode: Vec<&str> = vec!["-nostdin", "-loglevel", "error"];
-    if let Some(browser) = &found.browser {
-        decode.extend(["-user_agent", browser.as_str()]);
-    }
-    // ffmpeg jumps to `from` in the stream before it decodes, so a later start is quick.
-    #[rustfmt::skip]
-    decode.extend([
-        "-ss", &from, "-i", &found.address,
-        "-map", "0:v:0", "-vf", &scale, "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1",
-        "-map", "0:a:0?", "-ac", &channels, "-ar", &rate, "-f", "f32le", "pipe:3",
-    ]);
-    // The picture comes out of ffmpeg's output, the sound out of the first extra one.
-    let decoded = launch::run("ffmpeg", &decode, online, None, 1)?;
-    log_lines("ffmpeg", decoded.errors, 20);
-    let out = decoded.output;
-    let sound = decoded.extra.into_iter().next().ok_or("no sound")?;
-    if flags.stopped() {
-        return Ok(false);
-    }
+    let (out, sound) = match opened {
+        Ok(Some(outputs)) if !flags.stopped() => outputs,
+        Ok(_) => {
+            picture.clear();
+            return Ok(false);
+        }
+        Err(e) => {
+            picture.clear();
+            return Err(e);
+        }
+    };
     let (width, height) = VIDEO;
     let frames = read_ahead(out, (width * height * 4) as usize, FRAMES_AHEAD);
     let samples = read_ahead(sound, SOUND_CHUNK, SOUND_CHUNKS_AHEAD);
@@ -280,11 +290,17 @@ fn play(session: &'static Host, screen: u64, video: Video, flags: &Flags) -> Res
             if let Some(session) = crate::session() {
                 feed_sound(session, samples, &sound_clock, &sound_flags);
             }
-        })
-        .map_err(|e| e.to_string())?;
+        });
+    let sound = match sound {
+        Ok(sound) => sound,
+        Err(e) => {
+            picture.clear();
+            return Err(e.to_string());
+        }
+    };
     let shown = show_pictures(
-        session,
-        screen,
+        &mut picture,
+        &mut loading,
         frames,
         (video.from, video.length),
         &clock,
@@ -293,6 +309,52 @@ fn play(session: &'static Host, screen: u64, video: Video, flags: &Flags) -> Res
     // The sound plays out before anything plays next.
     let _ = sound.join();
     Ok(shown > 0 || clock.written.load(Ordering::Acquire) > 0)
+}
+
+/// Finds `what` unless it was `found` already, and starts ffmpeg decoding it from `from` seconds
+/// on: its picture and its sound. `None` if the player stopped meanwhile.
+fn open(
+    session: &Host,
+    what: &str,
+    found: Option<Stream>,
+    from: f64,
+    flags: &Flags,
+) -> Result<Option<(File, File)>, String> {
+    let found = match found {
+        Some(found) => found,
+        None => {
+            session.log(LogLevel::Info, &format!("PengTube: finding {what}"));
+            find(what)?
+        }
+    };
+    *flags.found.lock().unwrap_or_else(|e| e.into_inner()) = Some(found.clone());
+    if flags.stopped() {
+        return Ok(None);
+    }
+    session.log(
+        LogLevel::Info,
+        &format!("PengTube: playing from {from:.1}s"),
+    );
+    let scale = format!("fps={FPS},scale={}:{}", VIDEO.0, VIDEO.1);
+    let (rate, channels) = (RATE.to_string(), CHANNELS.to_string());
+    let from = format!("{:.3}", from.max(0.0));
+    let online = found.address.starts_with("http");
+    let mut decode: Vec<&str> = vec!["-nostdin", "-loglevel", "error"];
+    if let Some(browser) = &found.browser {
+        decode.extend(["-user_agent", browser.as_str()]);
+    }
+    // ffmpeg jumps to `from` in the stream before it decodes, so a later start is quick.
+    #[rustfmt::skip]
+    decode.extend([
+        "-ss", &from, "-i", &found.address,
+        "-map", "0:v:0", "-vf", &scale, "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1",
+        "-map", "0:a:0?", "-ac", &channels, "-ar", &rate, "-f", "f32le", "pipe:3",
+    ]);
+    // The picture comes out of ffmpeg's output, the sound out of the first extra one.
+    let decoded = launch::run("ffmpeg", &decode, online, None, 1)?;
+    log_lines("ffmpeg", decoded.errors, 20);
+    let sound = decoded.extra.into_iter().next().ok_or("no sound")?;
+    Ok(Some((decoded.output, sound)))
 }
 
 /// Reads `from` in whole chunks of `size` bytes, up to `most` of them ahead of what is taken:
@@ -380,103 +442,170 @@ fn heard(session: &Host, clock: &Clock) -> Option<f64> {
     Some(played as f64 / (f64::from(RATE) * f64::from(CHANNELS)))
 }
 
-/// Paints each decoded frame when the sound reaches it, skipping frames that are already late:
-/// at its place under the search with a bar of how much has played, or turned to fill the screen.
-/// How many frames came.
-fn show_pictures(
-    session: &Host,
+/// Which player may paint the video's place: the newest. One that was replaced paints nothing
+/// more, not even its last clearing, so nothing of it is left over the next.
+static PAINTER: Mutex<u64> = Mutex::new(0);
+static PLAYERS: AtomicU64 = AtomicU64::new(0);
+
+/// Makes the next player the one to paint, and gives its number.
+fn take_painting() -> u64 {
+    let painter = PLAYERS.fetch_add(1, Ordering::AcqRel) + 1;
+    *PAINTER.lock().unwrap_or_else(|e| e.into_inner()) = painter;
+    painter
+}
+
+/// Leave to paint, held while painting, if `painter` is the newest player.
+fn newest(painter: u64) -> Option<std::sync::MutexGuard<'static, u64>> {
+    let newest = PAINTER.lock().unwrap_or_else(|e| e.into_inner());
+    (*newest == painter).then_some(newest)
+}
+
+/// The video's place on the phone, as one player paints it.
+struct Picture {
+    session: &'static Host,
     screen: u64,
+    painter: u64,
+    when: Vec<ScreenPoint>,
+    turned: Vec<u8>,
+    /// Whether something may be on the screen that this player is to take away.
+    on: bool,
+}
+
+impl Picture {
+    fn new(session: &'static Host, screen: u64, painter: u64) -> Picture {
+        Picture {
+            session,
+            screen,
+            painter,
+            when: home::points(),
+            turned: Vec::new(),
+            // The player before may have left a picture.
+            on: true,
+        }
+    }
+
+    /// Paints `frame`, the video's size: at its place under the search, or turned to fill the
+    /// screen. Nothing if a newer player paints.
+    fn paint(&mut self, frame: &[u8], turn: bool) {
+        let Some(_painting) = newest(self.painter) else {
+            return;
+        };
+        let screens = self.session.screens();
+        if turn {
+            turn_to_fill(frame, VIDEO, &mut self.turned);
+            let rect = (0, 0, SCREEN.0, SCREEN.1);
+            screens.paint_when(
+                self.screen,
+                0,
+                rect,
+                &self.turned,
+                0,
+                &self.when,
+                home::NEEDED,
+            );
+        } else {
+            let rect = (VIDEO_AT.0, VIDEO_AT.1, VIDEO.0, VIDEO.1);
+            screens.paint_when(self.screen, 0, rect, frame, 0, &self.when, home::NEEDED);
+        }
+        self.on = true;
+    }
+
+    /// Takes what this player painted away. Nothing if a newer player paints.
+    fn clear(&mut self) {
+        let Some(_painting) = newest(self.painter) else {
+            return;
+        };
+        self.session
+            .screens()
+            .paint(self.screen, 0, (0, 0, 1, 1), &[]);
+        self.on = false;
+    }
+}
+
+/// What the video's place shows until the first frame: PengTube loading it.
+struct Loading {
+    spinner: loading::Spinner,
+    frame: Vec<u8>,
+    /// The first frame showed, and the loading picture is done.
+    done: bool,
+}
+
+impl Loading {
+    fn new() -> Loading {
+        Loading {
+            spinner: loading::Spinner::new(Instant::now()),
+            frame: Vec::new(),
+            done: false,
+        }
+    }
+
+    /// Paints the loading picture if it is time it moved on, with the glyph of a press over it;
+    /// takes it away while PengTube is not shown.
+    fn show(&mut self, picture: &mut Picture, flags: &Flags) {
+        if self.done {
+            return;
+        }
+        if !flags.shown() {
+            if picture.on {
+                picture.clear();
+            }
+            return;
+        }
+        let now = Instant::now();
+        let Some(spun) = self.spinner.next(now) else {
+            return;
+        };
+        self.frame.clear();
+        self.frame.extend_from_slice(spun);
+        glyph::draw_flash(&mut self.frame, VIDEO, now);
+        picture.paint(&self.frame, flags.turned());
+    }
+}
+
+/// Paints each decoded frame when the sound reaches it, skipping frames that are already late,
+/// with a bar of how much has played unless turned to fill the screen, and the glyph of a press
+/// over it. The loading picture shows until the first. How many frames came.
+fn show_pictures(
+    picture: &mut Picture,
+    loading: &mut Loading,
     from: Receiver<Vec<u8>>,
     (start, length): (f64, Option<f64>),
     clock: &Clock,
     flags: &Flags,
 ) -> u64 {
-    let when = home::points();
+    let session = picture.session;
     let begun = Instant::now();
     let mut index = 0u64;
-    let mut painted = false;
-    let mut turned = Vec::new();
-    let mut barred = Vec::new();
-    // The frame on the screen, when it is due, and whether it was painted turned.
+    let mut composed = Vec::new();
+    // The frame last painted, when it is due, and whether it was painted turned.
     let mut last: Option<(Vec<u8>, f64, bool)> = None;
-    // Whether the picture on the screen has a press's glyph over it, and when it was painted.
+    // Whether the frame on the screen has a press's glyph over it, and when it was painted.
     let mut flashed = false;
     let mut repainted = Instant::now();
-    // Paints a frame with the glyph of the last press over it; whether the glyph showed.
-    let mut paint = |frame: &[u8], due: f64, turn: bool| {
-        barred.clear();
-        barred.extend_from_slice(frame);
+    // Paints a frame with the bar and the glyph of the last press; whether the glyph showed.
+    let mut paint = |picture: &mut Picture, frame: &[u8], due: f64, turn: bool| {
+        composed.clear();
+        composed.extend_from_slice(frame);
         if let Some(length) = length
             && length > 0.0
             && !turn
         {
-            progress(&mut barred, VIDEO, (start + due) / length);
+            progress(&mut composed, VIDEO, (start + due) / length);
         }
-        let flashed = glyph::draw_flash(&mut barred, VIDEO, Instant::now());
-        if turn {
-            turn_to_fill(&barred, VIDEO, &mut turned);
-            let (width, height) = SCREEN;
-            let rect = (0, 0, width, height);
-            session
-                .screens()
-                .paint_when(screen, 0, rect, &turned, 0, &when, home::NEEDED);
-        } else {
-            let rect = (VIDEO_AT.0, VIDEO_AT.1, VIDEO.0, VIDEO.1);
-            session
-                .screens()
-                .paint_when(screen, 0, rect, &barred, 0, &when, home::NEEDED);
-        }
+        let flashed = glyph::draw_flash(&mut composed, VIDEO, Instant::now());
+        picture.paint(&composed, turn);
         flashed
-    };
-    let clear = || session.screens().paint(screen, 0, (0, 0, 1, 1), &[]);
-    // Until the first frame shows, the video's place shows PengTube loading it.
-    let mut spinner = loading::Spinner::new(begun);
-    let mut spun = false;
-    let mut spun_turned = Vec::new();
-    let mut spun_frame = Vec::new();
-    let mut started = false;
-    let mut spin = |started: bool| {
-        if started {
-            return;
-        }
-        if !flags.shown.load(Ordering::Acquire) {
-            if spun {
-                clear();
-                spun = false;
-            }
-            return;
-        }
-        let Some(frame) = spinner.next(Instant::now()) else {
-            return;
-        };
-        spun_frame.clear();
-        spun_frame.extend_from_slice(frame);
-        glyph::draw_flash(&mut spun_frame, VIDEO, Instant::now());
-        let frame = &spun_frame[..];
-        if flags.turned() {
-            turn_to_fill(frame, VIDEO, &mut spun_turned);
-            let rect = (0, 0, SCREEN.0, SCREEN.1);
-            session
-                .screens()
-                .paint_when(screen, 0, rect, &spun_turned, 0, &when, home::NEEDED);
-        } else {
-            let rect = (VIDEO_AT.0, VIDEO_AT.1, VIDEO.0, VIDEO.1);
-            session
-                .screens()
-                .paint_when(screen, 0, rect, frame, 0, &when, home::NEEDED);
-        }
-        spun = true;
     };
     while !flags.stopped() {
         let frame = loop {
-            if started {
+            if loading.done {
                 break from.recv().ok();
             }
             match from.recv_timeout(loading::EVERY) {
                 Ok(frame) => break Some(frame),
                 Err(RecvTimeoutError::Disconnected) => break None,
                 Err(RecvTimeoutError::Timeout) if flags.stopped() => break None,
-                Err(RecvTimeoutError::Timeout) => spin(false),
+                Err(RecvTimeoutError::Timeout) => loading.show(picture, flags),
             }
         };
         let Some(frame) = frame else {
@@ -489,21 +618,24 @@ fn show_pictures(
                 break;
             }
             if flags.paused() {
-                // Turning while paused turns the frame on the screen, and a press's glyph comes
-                // and goes over it.
-                let turn = flags.turned();
+                // While paused, the frame on the screen goes when PengTube is put away and comes
+                // back with it, turns as the video does, and a press's glyph comes and goes over it.
                 let now = Instant::now();
-                let flashing = (flashed || glyph::showing(now))
-                    && now.duration_since(repainted) >= loading::EVERY;
-                if let Some((frame, due, was)) = last.as_mut()
-                    && (*was != turn || flashing)
-                    && painted
-                {
-                    flashed = paint(frame, *due, turn);
-                    repainted = now;
-                    *was = turn;
+                let turn = flags.turned();
+                if !flags.shown() {
+                    if picture.on {
+                        picture.clear();
+                    }
+                } else if let Some((frame, due, was)) = last.as_mut() {
+                    let flashing = (flashed || glyph::showing(now))
+                        && now.duration_since(repainted) >= loading::EVERY;
+                    if !picture.on || *was != turn || flashing {
+                        flashed = paint(picture, frame, *due, turn);
+                        repainted = now;
+                        *was = turn;
+                    }
                 }
-                spin(started);
+                loading.show(picture, flags);
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             }
@@ -515,28 +647,30 @@ fn show_pictures(
             if now >= due {
                 break;
             }
-            spin(started);
+            loading.show(picture, flags);
             std::thread::sleep(Duration::from_secs_f64((due - now).clamp(0.001, 0.01)));
         }
+        if flags.stopped() {
+            break;
+        }
         let late = heard(session, clock).is_some_and(|now| now - due > 2.0 / f64::from(FPS));
-        let shown = flags.shown.load(Ordering::Acquire);
-        if shown && !late {
+        if !flags.shown() {
+            if picture.on {
+                picture.clear();
+            }
+        } else if !late {
             let turn = flags.turned();
-            flashed = paint(&frame, due, turn);
+            flashed = paint(picture, &frame, due, turn);
             repainted = Instant::now();
             flags
                 .position
                 .store((start + due).to_bits(), Ordering::Release);
             last = Some((frame, due, turn));
-            painted = true;
-            started = true;
-        } else if !shown && painted {
-            clear();
-            painted = false;
+            loading.done = true;
         }
     }
     // A frame painted after PengTube closed would stay; the last word is to paint nothing.
-    clear();
+    picture.clear();
     index
 }
 
@@ -601,6 +735,15 @@ fn turn_to_fill(frame: &[u8], size: (u32, u32), out: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_newest_player_paints() {
+        let first = take_painting();
+        assert!(newest(first).is_some(), "the only player paints");
+        let second = take_painting();
+        assert!(newest(first).is_none(), "the one replaced paints no more");
+        assert!(newest(second).is_some(), "the newest paints");
+    }
 
     #[test]
     fn the_stream_is_read_from_what_yt_dlp_printed() {

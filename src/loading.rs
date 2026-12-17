@@ -1,6 +1,7 @@
 //! What the video's place shows while the video loads: PengTube's icon, with red wisps swirling
 //! around it until the first picture comes.
 
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::art::{self, Art};
@@ -77,26 +78,70 @@ fn radii() -> (f32, f32) {
     (art::SIZE.0 as f32 / 2.0, art::SIZE.1 as f32 / 2.0)
 }
 
-/// The loading picture over time.
-pub struct Spinner {
-    begun: Instant,
-    last: Option<Instant>,
-    /// The backdrop with the icon on it, which every picture starts from.
-    still: Vec<u8>,
-    frame: Vec<u8>,
-}
-
-impl Spinner {
-    pub fn new(now: Instant) -> Spinner {
+/// The backdrop with the icon on it, which every picture starts from; made once.
+fn still() -> &'static [u8] {
+    static STILL: OnceLock<Vec<u8>> = OnceLock::new();
+    STILL.get_or_init(|| {
         let backdrop = Art {
             width: VIDEO.0,
             height: VIDEO.1,
             rgba: BACKDROP.repeat((VIDEO.0 * VIDEO.1) as usize),
         };
+        art::over(&art::icon(), &backdrop).rgba
+    })
+}
+
+/// A pixel the wisps can reach: where it is in the picture, how far out from the icon's edge,
+/// and where around it, as a share of the way around.
+struct Spot {
+    at: usize,
+    beyond: f32,
+    around: f64,
+}
+
+/// Every pixel the wisps can reach, worked out once.
+fn reach() -> &'static [Spot] {
+    static SPOTS: OnceLock<Vec<Spot>> = OnceLock::new();
+    SPOTS.get_or_init(|| {
+        let (width, height) = (VIDEO.0 as usize, VIDEO.1 as usize);
+        let centre = (width as f32 / 2.0, height as f32 / 2.0);
+        let (a, b) = radii();
+        let far = a.max(b) + REACH;
+        let top = (centre.1 - far).floor().max(0.0) as usize;
+        let bottom = ((centre.1 + far).ceil() as usize).min(height);
+        let left = (centre.0 - far).floor().max(0.0) as usize;
+        let right = ((centre.0 + far).ceil() as usize).min(width);
+        let mut spots = Vec::new();
+        for y in top..bottom {
+            for x in left..right {
+                let (dx, dy) = (x as f32 + 0.5 - centre.0, y as f32 + 0.5 - centre.1);
+                let (nx, ny) = (dx / a, dy / b);
+                let beyond = ((nx * nx + ny * ny).sqrt() - 1.0) * (a + b) / 2.0;
+                if (0.0..REACH).contains(&beyond) {
+                    spots.push(Spot {
+                        at: (y * width + x) * 4,
+                        beyond,
+                        around: f64::from(ny.atan2(nx)) / std::f64::consts::TAU,
+                    });
+                }
+            }
+        }
+        spots
+    })
+}
+
+/// The loading picture over time.
+pub struct Spinner {
+    begun: Instant,
+    last: Option<Instant>,
+    frame: Vec<u8>,
+}
+
+impl Spinner {
+    pub fn new(now: Instant) -> Spinner {
         Spinner {
             begun: now,
             last: None,
-            still: art::over(&art::icon(), &backdrop).rgba,
             frame: Vec::new(),
         }
     }
@@ -112,7 +157,7 @@ impl Spinner {
         }
         self.last = Some(now);
         let seconds = now.duration_since(self.begun).as_secs_f64();
-        draw(&self.still, seconds, &mut self.frame);
+        draw(still(), seconds, &mut self.frame);
         Some(&self.frame)
     }
 }
@@ -121,46 +166,28 @@ impl Spinner {
 fn draw(still: &[u8], seconds: f64, out: &mut Vec<u8>) {
     out.clear();
     out.extend_from_slice(still);
-    let (width, height) = (VIDEO.0 as usize, VIDEO.1 as usize);
-    let centre = (width as f32 / 2.0, height as f32 / 2.0);
-    let (a, b) = radii();
     let shown = smooth((seconds / FADE_IN).min(1.0) as f32);
     if shown <= 0.0 {
         return;
     }
-    let reach = b + REACH;
-    let top = (centre.1 - reach).floor().max(0.0) as usize;
-    let bottom = ((centre.1 + reach).ceil() as usize).min(height);
-    let left = (centre.0 - reach).floor().max(0.0) as usize;
-    let right = ((centre.0 + reach).ceil() as usize).min(width);
-    for y in top..bottom {
-        for x in left..right {
-            let (dx, dy) = (x as f32 + 0.5 - centre.0, y as f32 + 0.5 - centre.1);
-            let (nx, ny) = (dx / a, dy / b);
-            // How far out from the icon's edge this pixel is, and where around it.
-            let beyond = ((nx * nx + ny * ny).sqrt() - 1.0) * (a + b) / 2.0;
-            if !(0.0..REACH).contains(&beyond) {
+    let heads = WISPS.map(|wisp| wisp.head(seconds));
+    for spot in reach() {
+        let mut cover = 0.0f32;
+        for (wisp, head) in WISPS.iter().zip(heads) {
+            let bright = wisp.brightness((head - spot.around).rem_euclid(1.0));
+            if bright <= 0.0 {
                 continue;
             }
-            let around = f64::from(ny.atan2(nx)) / std::f64::consts::TAU;
-            let mut cover = 0.0f32;
-            for wisp in &WISPS {
-                let bright = wisp.brightness((wisp.head(seconds) - around).rem_euclid(1.0));
-                if bright <= 0.0 {
-                    continue;
-                }
-                // Soft at the edges, as smoke is.
-                let off = (beyond - wisp.out(around, seconds)) / wisp.width;
-                cover += bright * (-off * off).exp();
-            }
-            let cover = cover.min(1.0) * shown;
-            if cover < 0.004 {
-                continue;
-            }
-            let i = (y * width + x) * 4;
-            for (c, &swirl) in out[i..i + 3].iter_mut().zip(&SWIRL) {
-                *c = (f32::from(*c) + (f32::from(swirl) - f32::from(*c)) * cover).round() as u8;
-            }
+            // Soft at the edges, as smoke is.
+            let off = (spot.beyond - wisp.out(spot.around, seconds)) / wisp.width;
+            cover += bright * (-off * off).exp();
+        }
+        let cover = cover.min(1.0) * shown;
+        if cover < 0.004 {
+            continue;
+        }
+        for (c, &swirl) in out[spot.at..spot.at + 3].iter_mut().zip(&SWIRL) {
+            *c = (f32::from(*c) + (f32::from(swirl) - f32::from(*c)) * cover).round() as u8;
         }
     }
 }
@@ -243,14 +270,13 @@ mod tests {
 
     #[test]
     fn the_wisps_fade_in_as_loading_starts_and_go_round() {
-        let now = Instant::now();
-        let still = Spinner::new(now).still;
+        let still = still();
         let mut frame = Vec::new();
-        draw(&still, 0.0, &mut frame);
+        draw(still, 0.0, &mut frame);
         assert_eq!(frame, still, "nothing swirls the moment loading starts");
         let wisp = &WISPS[0];
         let mut brightest = |seconds: f64| {
-            draw(&still, seconds, &mut frame);
+            draw(still, seconds, &mut frame);
             let share = wisp.head(seconds) - wisp.tail * 0.35;
             redness(&frame, on_path(wisp, share, seconds))
         };
