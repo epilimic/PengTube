@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use pengvin_mod::{Host, LogLevel};
 
@@ -183,24 +183,114 @@ fn redraw(session: &Host, app: &App) {
     if !SHOWN.load(Ordering::Acquire) {
         return;
     }
-    let Some(backdrop) = BACKDROP.get() else {
-        return;
-    };
-    let pill = PILL.get().and_then(Option::as_ref);
-    let canvas = app.draw(backdrop, pill, ICON.get());
-    let (width, height) = ui::SCREEN;
-    session.screens().paint_when(
-        SCREEN.load(Ordering::Acquire),
-        0,
-        (0, 0, width, height),
-        &canvas.rgba,
-        0,
-        &home::points(),
-        home::NEEDED,
-    );
     // The title shows under the search box, but not over a video turned to fill the screen.
     let title = app.title.as_deref().filter(|_| !app.turned);
     crate::marquee::show(session, title);
+    REDRAW.ask();
+    PAINTER.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("pengtube-painter".into())
+            .spawn(paint_screen)
+            .map_err(|e| {
+                session.log(
+                    LogLevel::Info,
+                    &format!("PengTube: cannot start drawing: {e}"),
+                );
+            })
+            .ok()
+    });
+}
+
+/// Asks for the screen to be drawn again, taken by the painter once for however many came
+/// meanwhile.
+struct Asks {
+    asked: Mutex<Ask>,
+    ready: Condvar,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Ask {
+    None,
+    Redraw,
+    Stop,
+}
+
+impl Asks {
+    fn ask(&self) {
+        let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+        if *asked == Ask::None {
+            *asked = Ask::Redraw;
+        }
+        self.ready.notify_one();
+    }
+
+    fn stop(&self) {
+        *self.asked.lock().unwrap_or_else(|e| e.into_inner()) = Ask::Stop;
+        self.ready.notify_one();
+    }
+
+    /// Waits for an ask and takes it: [`Ask::Redraw`] once for all asked since the last, or
+    /// [`Ask::Stop`] for good.
+    fn wait(&self) -> Ask {
+        let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+        while *asked == Ask::None {
+            asked = self.ready.wait(asked).unwrap_or_else(|e| e.into_inner());
+        }
+        match *asked {
+            Ask::Stop => Ask::Stop,
+            _ => std::mem::replace(&mut *asked, Ask::None),
+        }
+    }
+}
+
+static REDRAW: Asks = Asks {
+    asked: Mutex::new(Ask::None),
+    ready: Condvar::new(),
+};
+/// The thread that draws the screen, away from the title's frames, started at the first ask.
+static PAINTER: OnceLock<Option<std::thread::JoinHandle<()>>> = OnceLock::new();
+/// Held to paint the screen, and to put it away: nothing is painted after PengTube closed.
+static PAINTING: Mutex<()> = Mutex::new(());
+
+/// Draws the screen as asked until PengTube stops.
+fn paint_screen() {
+    let Some(session) = crate::session() else {
+        return;
+    };
+    let (width, height) = ui::SCREEN;
+    while REDRAW.wait() == Ask::Redraw {
+        let Some(backdrop) = BACKDROP.get() else {
+            continue;
+        };
+        let canvas = {
+            let guard = lock();
+            let Some(app) = guard.as_ref() else {
+                continue;
+            };
+            if !SHOWN.load(Ordering::Acquire) {
+                continue;
+            }
+            app.draw(backdrop, PILL.get().and_then(Option::as_ref), ICON.get())
+        };
+        let _painting = PAINTING.lock().unwrap_or_else(|e| e.into_inner());
+        if !SHOWN.load(Ordering::Acquire) {
+            continue;
+        }
+        session.screens().paint_when(
+            SCREEN.load(Ordering::Acquire),
+            0,
+            (0, 0, width, height),
+            &canvas.rgba,
+            0,
+            &home::points(),
+            home::NEEDED,
+        );
+    }
+}
+
+/// PengTube is stopping: the painter stops too.
+pub fn stop() {
+    REDRAW.stop();
 }
 
 /// PengTube opened: its screen shows as it was left, the first time with a search under way, and
@@ -230,7 +320,11 @@ pub fn opened(session: &Host) {
 
 /// PengTube closed: its screen and the video go, and the video pauses unless it plays on.
 pub fn closed(session: &Host) {
-    SHOWN.store(false, Ordering::Release);
+    {
+        // A drawing under way is not painted after this.
+        let _painting = PAINTING.lock().unwrap_or_else(|e| e.into_inner());
+        SHOWN.store(false, Ordering::Release);
+    }
     TYPING.store(false, Ordering::Release);
     SLIDING.store(false, Ordering::Release);
     hold_keys(session);
@@ -604,6 +698,24 @@ mod tests {
             assert_eq!(focus_change(typing, holding), want, "{name}");
         }
     }
+    #[test]
+    fn asks_to_redraw_are_taken_once_however_many_came_and_a_stop_stays() {
+        let asks = Asks {
+            asked: Mutex::new(Ask::None),
+            ready: Condvar::new(),
+        };
+        for _ in 0..3 {
+            asks.ask();
+        }
+        assert_eq!(asks.wait(), Ask::Redraw, "the asks are taken");
+        assert_eq!(*asks.asked.lock().unwrap(), Ask::None, "all at once");
+        asks.ask();
+        asks.stop();
+        asks.ask();
+        assert_eq!(asks.wait(), Ask::Stop, "a stop comes before a redraw");
+        assert_eq!(asks.wait(), Ask::Stop, "and stays");
+    }
+
     #[test]
     fn a_skip_lands_inside_the_video() {
         let cases = [

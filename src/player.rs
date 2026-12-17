@@ -6,7 +6,7 @@
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -359,22 +359,37 @@ fn open(
 
 /// Reads `from` in whole chunks of `size` bytes, up to `most` of them ahead of what is taken:
 /// ffmpeg writes the picture and the sound as it decodes them, and must not wait on one while the
-/// other runs dry. A chunk cut short at the end is dropped.
-fn read_ahead(mut from: File, size: usize, most: usize) -> Receiver<Vec<u8>> {
-    let (send, receive) = std::sync::mpsc::sync_channel(most);
+/// other runs dry. A chunk cut short at the end is dropped. Chunks given back are read into again.
+fn read_ahead(mut from: File, size: usize, most: usize) -> Ahead {
+    let (send, chunks) = std::sync::mpsc::sync_channel(most);
+    let (spare, spares) = std::sync::mpsc::channel::<Vec<u8>>();
     std::thread::spawn(move || {
         loop {
-            let mut chunk = vec![0u8; size];
+            let mut chunk = spares.try_recv().unwrap_or_default();
+            chunk.resize(size, 0);
             if from.read_exact(&mut chunk).is_err() || send.send(chunk).is_err() {
                 break;
             }
         }
     });
-    receive
+    Ahead { chunks, spare }
+}
+
+/// The chunks of a program's output read ahead, and the way back for those done with.
+struct Ahead {
+    chunks: Receiver<Vec<u8>>,
+    spare: Sender<Vec<u8>>,
+}
+
+impl Ahead {
+    /// Gives `chunk` back to be read into again.
+    fn give_back(&self, chunk: Vec<u8>) {
+        let _ = self.spare.send(chunk);
+    }
 }
 
 /// Copies the decoded sound into a mod audio stream, keeping [`AHEAD`] of it queued.
-fn feed_sound(session: &Host, from: Receiver<Vec<u8>>, clock: &Clock, flags: &Flags) {
+fn feed_sound(session: &Host, from: Ahead, clock: &Clock, flags: &Flags) {
     let mut volume = flags.volume();
     let Some(stream) = session.audio().stream_open(RATE, CHANNELS, volume) else {
         session.log(
@@ -387,7 +402,7 @@ fn feed_sound(session: &Host, from: Receiver<Vec<u8>>, clock: &Clock, flags: &Fl
     let ahead = (AHEAD.as_secs_f64() * f64::from(RATE)) as usize * usize::from(CHANNELS);
     let mut samples = Vec::with_capacity(SOUND_CHUNK / 4);
     while !flags.stopped() {
-        let Ok(bytes) = from.recv() else {
+        let Ok(bytes) = from.chunks.recv() else {
             break;
         };
         samples.clear();
@@ -398,6 +413,7 @@ fn feed_sound(session: &Host, from: Receiver<Vec<u8>>, clock: &Clock, flags: &Fl
                 .iter()
                 .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
         );
+        from.give_back(bytes);
         let mut rest = &samples[..];
         while !rest.is_empty() && !flags.stopped() {
             if flags.volume() != volume {
@@ -568,7 +584,7 @@ impl Loading {
 fn show_pictures(
     picture: &mut Picture,
     loading: &mut Loading,
-    from: Receiver<Vec<u8>>,
+    from: Ahead,
     (start, length): (f64, Option<f64>),
     clock: &Clock,
     flags: &Flags,
@@ -599,9 +615,9 @@ fn show_pictures(
     while !flags.stopped() {
         let frame = loop {
             if loading.done {
-                break from.recv().ok();
+                break from.chunks.recv().ok();
             }
-            match from.recv_timeout(loading::EVERY) {
+            match from.chunks.recv_timeout(loading::EVERY) {
                 Ok(frame) => break Some(frame),
                 Err(RecvTimeoutError::Disconnected) => break None,
                 Err(RecvTimeoutError::Timeout) if flags.stopped() => break None,
@@ -665,9 +681,14 @@ fn show_pictures(
             flags
                 .position
                 .store((start + due).to_bits(), Ordering::Release);
-            last = Some((frame, due, turn));
+            if let Some((done, ..)) = last.replace((frame, due, turn)) {
+                from.give_back(done);
+            }
             loading.done = true;
+            continue;
         }
+        // A frame not painted is read into again.
+        from.give_back(frame);
     }
     // A frame painted after PengTube closed would stay; the last word is to paint nothing.
     picture.clear();
@@ -716,17 +737,24 @@ fn turn_to_fill(frame: &[u8], size: (u32, u32), out: &mut Vec<u8>) {
     out.resize(screen_width * screen_height * 4, 0);
     // Down the screen is along the frame, left to right; leftward is down it.
     let columns = samples(screen_height, width, 4, false);
-    let rows = samples(screen_width, height, width * 4, true);
+    let rows = samples(screen_width, height, 1, true);
+    // Each line of the screen is a column of the frame: the two columns of the frame either side
+    // of it are mixed once down the frame's whole height, then each pixel along the line mixes
+    // the two rows either side of it from that.
+    let mut mixed: Vec<[u32; 4]> = vec![[0; 4]; height];
     for (line, &(left, right, across)) in out.chunks_exact_mut(screen_width * 4).zip(&columns) {
         let stay = 256 - across;
+        for (row, mixed) in frame.chunks_exact(width * 4).zip(&mut mixed) {
+            let (a, b) = (&row[left..left + 4], &row[right..right + 4]);
+            for k in 0..4 {
+                mixed[k] = u32::from(a[k]) * stay + u32::from(b[k]) * across;
+            }
+        }
         for (pixel, &(top, bottom, down)) in line.as_chunks_mut::<4>().0.iter_mut().zip(&rows) {
             let up = 256 - down;
-            let (a, b) = (&frame[top + left..][..4], &frame[top + right..][..4]);
-            let (c, d) = (&frame[bottom + left..][..4], &frame[bottom + right..][..4]);
+            let (upper, lower) = (&mixed[top], &mixed[bottom]);
             for k in 0..4 {
-                let upper = u32::from(a[k]) * stay + u32::from(b[k]) * across;
-                let lower = u32::from(c[k]) * stay + u32::from(d[k]) * across;
-                pixel[k] = ((upper * up + lower * down + (1 << 15)) >> 16) as u8;
+                pixel[k] = ((upper[k] * up + lower[k] * down + (1 << 15)) >> 16) as u8;
             }
         }
     }
@@ -735,6 +763,27 @@ fn turn_to_fill(frame: &[u8], size: (u32, u32), out: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_is_read_in_whole_chunks_and_those_given_back_are_read_into_again() {
+        use std::io::Write;
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let ahead = read_ahead(File::from(std::os::fd::OwnedFd::from(reader)), 4, 1);
+        writer.write_all(&[1, 2, 3, 4]).unwrap();
+        let first = ahead.chunks.recv().unwrap();
+        assert_eq!(first, [1, 2, 3, 4], "a whole chunk");
+        // Given back shorter or longer, a chunk is read into at its size all the same.
+        ahead.give_back(vec![9; 7]);
+        ahead.give_back(vec![9]);
+        writer.write_all(&[5, 6, 7, 8, 9, 10, 11, 12, 13]).unwrap();
+        drop(writer);
+        let rest: Vec<Vec<u8>> = ahead.chunks.iter().collect();
+        assert_eq!(
+            rest,
+            [vec![5, 6, 7, 8], vec![9, 10, 11, 12]],
+            "the end cut short is dropped"
+        );
+    }
 
     #[test]
     fn only_the_newest_player_paints() {
@@ -832,6 +881,19 @@ mod tests {
         turn_to_fill(&frame, (width, height), &mut out);
         let (sw, sh) = (SCREEN.0 as usize, SCREEN.1 as usize);
         assert_eq!(out.len(), sw * sh * 4);
+        // Between columns of the frame, the screen's lines mix the two.
+        let mut halves = vec![0u8; (width * height * 4) as usize];
+        for (i, pixel) in halves.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let shade = if i as u32 % width < width / 2 { 0 } else { 255 };
+            pixel.copy_from_slice(&[shade, shade, shade, 255]);
+        }
+        let mut mixed = Vec::new();
+        turn_to_fill(&halves, (width, height), &mut mixed);
+        let between = mixed[(sh / 2 - 1) * sw * 4];
+        assert!(
+            (100..160).contains(&between),
+            "half way between black and white: {between}"
+        );
         let pixel =
             |x: usize, y: usize| <[u8; 4]>::try_from(&out[(y * sw + x) * 4..][..4]).unwrap();
         let cases = [

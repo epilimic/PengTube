@@ -572,6 +572,7 @@ fn captures(vk: u8) -> bool {
 }
 
 unsafe extern "C" fn shutdown(_user: usize) {
+    app::stop();
     if let Some(session) = SESSION.get() {
         session.log(LogLevel::Info, "PengTube: stopped");
     }
