@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use crate::art::Art;
 use crate::draw::{self, Rect};
 use crate::feed;
+use crate::glyph::{self, Glyph};
 use crate::nav;
 
 /// The phone's screen.
@@ -62,8 +63,18 @@ pub const TITLE: (u32, u32, u32, u32) = (16, 148, 480, 22);
 /// The video, under the title, 16:9 as the phone shows it.
 pub const VIDEO: (u32, u32) = (512, 326);
 pub const VIDEO_AT: (u32, u32) = (0, 172);
-/// The feed starts under the title, or under the video while one plays.
+/// The feed starts under the title, or under the video and its controls while one plays.
 const FEED_TOP: f32 = 172.0;
+/// The video's controls, in a row under it: play or pause, back, forward, and the next video.
+const CONTROLS: Rect = Rect {
+    x: 16.0,
+    y: (VIDEO_AT.1 + VIDEO.1) as f32 + 6.0,
+    width: 480.0,
+    height: 30.0,
+};
+const CONTROL_GAP: f32 = 12.0;
+/// How far back and forward a skip goes, in seconds.
+pub const SKIP: i32 = 10;
 const ROW: f32 = 124.0;
 /// The feed asks for more once the highlight or the video playing is this many rows from its end.
 const NEAR: usize = 5;
@@ -109,7 +120,27 @@ pub enum Action {
     Autoplay(bool),
     /// The volume, turned to this step.
     Volume(u8),
+    /// Skip this many seconds on, or back if below 0.
+    Skip(i32),
+    /// Play the feed's entry at this index, the one after the video playing.
+    Next(usize),
 }
+
+/// The video's controls, in the order they sit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Control {
+    PlayPause,
+    Back,
+    Forward,
+    Next,
+}
+
+pub const CONTROL_ORDER: [Control; 4] = [
+    Control::PlayPause,
+    Control::Back,
+    Control::Forward,
+    Control::Next,
+];
 
 /// Where the highlight can be: the two switches and the volume side by side, the penguin button
 /// and the search box side by side, or a row of the feed.
@@ -118,7 +149,9 @@ const AUTOPLAY_SPOT: usize = 1;
 const VOLUME_SPOT: usize = 2;
 const PENGUIN_SPOT: usize = 3;
 const SEARCH_SPOT: usize = 4;
-const FIRST_ROW: usize = 5;
+/// The video's controls, while one plays.
+const CONTROLS_SPOT: usize = 5;
+const FIRST_ROW: usize = 6;
 
 pub struct App {
     pub query: String,
@@ -150,6 +183,8 @@ pub struct App {
     pub volume: u8,
     /// Accept on the volume took it: left and right turn it until accept or back lets it go.
     pub slide: bool,
+    /// Which of the video's controls is highlighted, in [`CONTROL_ORDER`].
+    pub control: usize,
 }
 
 impl App {
@@ -173,6 +208,7 @@ impl App {
             autoplay,
             volume: volume.min(LOUDEST),
             slide: false,
+            control: 0,
         }
     }
 
@@ -183,7 +219,7 @@ impl App {
 
     fn feed_top(&self) -> f32 {
         if self.playing.is_some() {
-            FEED_TOP + VIDEO.1 as f32 + 8.0
+            CONTROLS.y + CONTROLS.height + 8.0
         } else {
             FEED_TOP
         }
@@ -212,9 +248,10 @@ impl App {
         self.ended = entries.len() < feed::PAGE;
         self.entries = entries;
         self.top = 0;
-        // The penguin button keeps the highlight, so it can be pressed again for another search.
-        self.spot = if self.spot == PENGUIN_SPOT {
-            PENGUIN_SPOT
+        // The penguin button keeps the highlight, so it can be pressed again for another search,
+        // and so do the video's controls.
+        self.spot = if self.spot == PENGUIN_SPOT || self.spot == CONTROLS_SPOT {
+            self.spot
         } else if self.entries.is_empty() {
             SEARCH_SPOT
         } else {
@@ -274,8 +311,27 @@ impl App {
         if !self.autoplay || self.playing.as_deref() != Some(id) {
             return None;
         }
-        let at = self.entries.iter().position(|e| e.id == id)?;
+        self.next()
+    }
+
+    /// The feed's video after the one playing, if there is one.
+    fn next(&self) -> Option<usize> {
+        let playing = self.playing.as_deref()?;
+        let at = self.entries.iter().position(|e| e.id == playing)?;
         (at + 1 < self.entries.len()).then_some(at + 1)
+    }
+
+    /// Carries out the highlighted control.
+    fn use_control(&mut self) -> Action {
+        match CONTROL_ORDER[self.control.min(CONTROL_ORDER.len() - 1)] {
+            Control::PlayPause => {
+                self.paused = !self.paused;
+                Action::Pause
+            }
+            Control::Back => Action::Skip(-SKIP),
+            Control::Forward => Action::Skip(SKIP),
+            Control::Next => self.next().map_or(Action::None, Action::Next),
+        }
     }
 
     /// Left turns the volume down a step and right up one, as far as it goes.
@@ -348,15 +404,25 @@ impl App {
             };
         }
         let last = FIRST_ROW + self.entries.len();
+        let playing = self.playing.is_some();
         match press {
             // Up goes to the switch above: the penguin button is under the first, the search box
             // reaches under the second.
             nav::UP if self.spot == PENGUIN_SPOT => self.spot = BACKGROUND_SPOT,
             nav::UP if self.spot == SEARCH_SPOT => self.spot = AUTOPLAY_SPOT,
-            nav::UP if self.spot == FIRST_ROW => self.spot = SEARCH_SPOT,
+            // While a video plays, its controls sit between the search box and the feed.
+            nav::UP if self.spot == FIRST_ROW && playing => self.spot = CONTROLS_SPOT,
+            nav::UP if self.spot == FIRST_ROW || self.spot == CONTROLS_SPOT => {
+                self.spot = SEARCH_SPOT;
+            }
             nav::UP if self.spot > FIRST_ROW => self.spot -= 1,
             nav::DOWN if self.spot < PENGUIN_SPOT => self.spot = SEARCH_SPOT,
+            nav::DOWN if self.spot < CONTROLS_SPOT && playing => self.spot = CONTROLS_SPOT,
             nav::DOWN if self.spot < FIRST_ROW && FIRST_ROW < last => self.spot = FIRST_ROW,
+            nav::LEFT if self.spot == CONTROLS_SPOT && self.control > 0 => self.control -= 1,
+            nav::RIGHT if self.spot == CONTROLS_SPOT && self.control + 1 < CONTROL_ORDER.len() => {
+                self.control += 1;
+            }
             nav::DOWN if self.spot >= FIRST_ROW && self.spot + 1 < last => self.spot += 1,
             nav::LEFT if self.spot == AUTOPLAY_SPOT => self.spot = BACKGROUND_SPOT,
             nav::LEFT if self.spot == SEARCH_SPOT => self.spot = PENGUIN_SPOT,
@@ -383,6 +449,7 @@ impl App {
                         self.slide = true;
                         Action::Redraw
                     }
+                    CONTROLS_SPOT => self.use_control(),
                     row => Action::Play(row - FIRST_ROW),
                 };
             }
@@ -454,6 +521,9 @@ impl App {
         }
         self.draw_switches(&mut canvas);
         self.draw_search(&mut canvas, icon);
+        if self.playing.is_some() {
+            self.draw_controls(&mut canvas);
+        }
         self.draw_feed(&mut canvas);
         canvas
     }
@@ -524,6 +594,56 @@ impl App {
             self.spot == VOLUME_SPOT,
             self.sliding(),
         );
+    }
+
+    /// The video's controls, each an icon in its share of the row, the skips with how far they
+    /// go beside them; the one highlighted outlined.
+    fn draw_controls(&self, canvas: &mut Art) {
+        let all = (0, i64::from(SCREEN.1));
+        let count = CONTROL_ORDER.len() as f32;
+        let wide = (CONTROLS.width - CONTROL_GAP * (count - 1.0)) / count;
+        let seconds = SKIP.to_string();
+        let size = 16.0;
+        for (n, control) in CONTROL_ORDER.into_iter().enumerate() {
+            let rect = Rect {
+                x: CONTROLS.x + n as f32 * (wide + CONTROL_GAP),
+                width: wide,
+                ..CONTROLS
+            };
+            draw::fill(canvas, rect, rect.height / 2.0, FIELD);
+            let glyph = match control {
+                Control::PlayPause if self.paused => Glyph::Play,
+                Control::PlayPause => Glyph::Pause,
+                Control::Back => Glyph::Back,
+                Control::Forward => Glyph::Forward,
+                Control::Next => Glyph::Next,
+            };
+            let words = matches!(control, Control::Back | Control::Forward);
+            let text = draw::width(draw::regular(), size, &seconds);
+            let glyph_size = 16.0;
+            let gap = 6.0;
+            let span = glyph_size + if words { gap + text } else { 0.0 };
+            let left = rect.x + (rect.width - span) / 2.0;
+            let middle = rect.y + rect.height / 2.0;
+            let [r, g, b, _] = WHITE;
+            let width = canvas.width as usize;
+            glyph::draw(
+                &mut canvas.rgba,
+                width,
+                glyph,
+                (left + glyph_size / 2.0, middle),
+                glyph_size,
+                [r, g, b],
+                1.0,
+            );
+            if words {
+                let at = (left + glyph_size + gap, middle + size * 0.35);
+                draw::text(canvas, draw::regular(), size, &seconds, at, WHITE, all);
+            }
+            if self.spot == CONTROLS_SPOT && self.control == n {
+                draw::outline(canvas, rect, rect.height / 2.0, 2.5, WHITE);
+            }
+        }
     }
 
     fn draw_feed(&self, canvas: &mut Art) {
@@ -888,6 +1008,116 @@ mod tests {
     }
 
     #[test]
+    fn while_a_video_plays_its_controls_sit_between_the_search_box_and_the_feed() {
+        let cases = [
+            (
+                "down from the search box",
+                SEARCH_SPOT,
+                0,
+                nav::DOWN,
+                CONTROLS_SPOT,
+                0,
+            ),
+            (
+                "down from the penguin",
+                PENGUIN_SPOT,
+                0,
+                nav::DOWN,
+                CONTROLS_SPOT,
+                0,
+            ),
+            (
+                "down to the feed",
+                CONTROLS_SPOT,
+                2,
+                nav::DOWN,
+                FIRST_ROW,
+                2,
+            ),
+            ("up from the feed", FIRST_ROW, 0, nav::UP, CONTROLS_SPOT, 0),
+            (
+                "up to the search box",
+                CONTROLS_SPOT,
+                1,
+                nav::UP,
+                SEARCH_SPOT,
+                1,
+            ),
+            (
+                "right along them",
+                CONTROLS_SPOT,
+                1,
+                nav::RIGHT,
+                CONTROLS_SPOT,
+                2,
+            ),
+            (
+                "left along them",
+                CONTROLS_SPOT,
+                1,
+                nav::LEFT,
+                CONTROLS_SPOT,
+                0,
+            ),
+            (
+                "not right past the last",
+                CONTROLS_SPOT,
+                3,
+                nav::RIGHT,
+                CONTROLS_SPOT,
+                3,
+            ),
+            (
+                "not left past the first",
+                CONTROLS_SPOT,
+                0,
+                nav::LEFT,
+                CONTROLS_SPOT,
+                0,
+            ),
+        ];
+        for (name, from, control, press, spot, want) in cases {
+            let mut app = app_with(5);
+            app.play(1);
+            app.spot = from;
+            app.control = control;
+            app.press(press);
+            assert_eq!((app.spot, app.control), (spot, want), "{name}");
+        }
+        let mut stopped = app_with(5);
+        stopped.spot = SEARCH_SPOT;
+        stopped.press(nav::DOWN);
+        assert_eq!(stopped.spot, FIRST_ROW, "no controls while nothing plays");
+        stopped.press(nav::UP);
+        assert_eq!(stopped.spot, SEARCH_SPOT, "nor on the way back up");
+    }
+
+    #[test]
+    fn the_video_s_controls_pause_skip_and_play_the_next() {
+        let cases = [
+            ("pause", 1, Control::PlayPause, Action::Pause, true),
+            ("back", 1, Control::Back, Action::Skip(-SKIP), false),
+            ("forward", 1, Control::Forward, Action::Skip(SKIP), false),
+            ("the next", 1, Control::Next, Action::Next(2), false),
+            ("none after the last", 4, Control::Next, Action::None, false),
+        ];
+        for (name, playing, control, want, paused) in cases {
+            let mut app = app_with(5);
+            app.play(playing);
+            app.spot = CONTROLS_SPOT;
+            app.control = CONTROL_ORDER.iter().position(|c| *c == control).unwrap();
+            assert_eq!(app.press(nav::ACCEPT), want, "{name}");
+            assert_eq!(app.paused, paused, "{name}: paused");
+        }
+        let mut app = app_with(5);
+        app.play(1);
+        app.spot = CONTROLS_SPOT;
+        app.press(nav::ACCEPT);
+        app.press(nav::ACCEPT);
+        assert!(!app.paused, "a second press plays on");
+    }
+
+    #[test]
     fn accept_does_what_the_highlight_is_on() {
         let cases = [
             ("a row plays", FIRST_ROW + 2, Action::Play(2)),
@@ -914,8 +1144,9 @@ mod tests {
     }
 
     #[test]
-    fn new_results_keep_the_highlight_only_on_the_penguin_button() {
+    fn new_results_keep_the_highlight_only_on_the_penguin_button_and_the_video_s_controls() {
         let cases = [
+            ("controls, results", CONTROLS_SPOT, 5, CONTROLS_SPOT),
             ("penguin button, results", PENGUIN_SPOT, 5, PENGUIN_SPOT),
             ("penguin button, nothing", PENGUIN_SPOT, 0, PENGUIN_SPOT),
             ("search box, results", SEARCH_SPOT, 5, FIRST_ROW),

@@ -5,7 +5,6 @@
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
-use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -14,7 +13,7 @@ use std::time::{Duration, Instant};
 use pengvin_mod::{Host, LogLevel};
 
 use crate::ui::{RED, SCREEN, VIDEO, VIDEO_AT};
-use crate::{home, launch, loading};
+use crate::{glyph, home, launch, loading};
 
 /// Frames a second.
 const FPS: u32 = 30;
@@ -28,6 +27,23 @@ const FRAMES_AHEAD: usize = FPS as usize;
 const SOUND_CHUNK: usize = 1024 * CHANNELS as usize * 4;
 const SOUND_CHUNKS_AHEAD: usize = 10 * RATE as usize / 1024;
 
+/// Where a video's picture and sound come from, once found: a file, or YouTube's stream and the
+/// browser it expects to be asked by. Found once, a video starts again from any second quickly.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stream {
+    pub address: String,
+    pub browser: Option<String>,
+}
+
+/// What to play: `what` is a file, a link, or words to search for, `found` its stream if already
+/// found, `from` the second to start at, and `length`, in seconds, fills a bar under the picture.
+pub struct Video {
+    pub what: String,
+    pub found: Option<Stream>,
+    pub from: f64,
+    pub length: Option<f64>,
+}
+
 /// A video playing, stopped when dropped: its threads stop reading, and the programs end when
 /// they next write. While paused the sound and the pictures wait; while not shown the sound plays
 /// on and the pictures are not painted.
@@ -38,6 +54,9 @@ pub struct Player {
     pub turned: Arc<AtomicBool>,
     /// How loud the sound plays, from 0 to 1, as the bits of an `f32`.
     pub volume: Arc<AtomicU32>,
+    /// The second of the video showing, as the bits of an `f64`.
+    position: Arc<AtomicU64>,
+    found: Arc<Mutex<Option<Stream>>>,
 }
 
 impl Drop for Player {
@@ -54,6 +73,8 @@ struct Flags {
     shown: Arc<AtomicBool>,
     turned: Arc<AtomicBool>,
     volume: Arc<AtomicU32>,
+    position: Arc<AtomicU64>,
+    found: Arc<Mutex<Option<Stream>>>,
 }
 
 impl Flags {
@@ -82,15 +103,12 @@ struct Clock {
 }
 
 impl Player {
-    /// Starts playing `what`: a file, a link, or words to search for. `screen` paints the picture,
-    /// `turned` to fill the screen. `length`, in seconds, fills a bar under the picture as it
-    /// plays. `volume`, from 0 to 1, is how loud. `ended` is called if it plays to its end without
-    /// being stopped.
+    /// Starts playing `video`. `screen` paints the picture, `turned` to fill the screen. `volume`,
+    /// from 0 to 1, is how loud. `ended` is called if it plays to its end without being stopped.
     pub fn start(
         screen: u64,
-        what: String,
+        video: Video,
         turned: bool,
-        length: Option<f64>,
         volume: f32,
         ended: Box<dyn FnOnce() + Send>,
     ) -> Player {
@@ -100,6 +118,8 @@ impl Player {
             shown: Arc::new(AtomicBool::new(true)),
             turned: Arc::new(AtomicBool::new(turned)),
             volume: Arc::new(AtomicU32::new(volume.to_bits())),
+            position: Arc::new(AtomicU64::new(video.from.to_bits())),
+            found: Arc::new(Mutex::new(video.found.clone())),
         };
         let flags = Flags {
             stop: Arc::clone(&player.stop),
@@ -107,6 +127,8 @@ impl Player {
             shown: Arc::clone(&player.shown),
             turned: Arc::clone(&player.turned),
             volume: Arc::clone(&player.volume),
+            position: Arc::clone(&player.position),
+            found: Arc::clone(&player.found),
         };
         let spawned = std::thread::Builder::new()
             .name("pengtube-player".into())
@@ -114,7 +136,8 @@ impl Player {
                 let Some(session) = crate::session() else {
                     return;
                 };
-                match play(session, screen, &what, length, &flags) {
+                let what = video.what.clone();
+                match play(session, screen, video, &flags) {
                     _ if flags.stopped() => {}
                     Ok(true) => ended(),
                     Ok(false) => {}
@@ -132,6 +155,57 @@ impl Player {
         }
         player
     }
+
+    /// The second of the video showing.
+    pub fn position(&self) -> f64 {
+        f64::from_bits(self.position.load(Ordering::Acquire))
+    }
+
+    /// The video's stream, once found.
+    pub fn found(&self) -> Option<Stream> {
+        self.found.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+/// The format asked of YouTube: picture and sound in one stream, no taller than the phone needs.
+const FORMAT: &str = "18/b[height<=480]/b";
+
+/// Finds where `what` plays from: a file as it is; anything else, through yt-dlp, a link or the
+/// first video words find.
+fn find(what: &str) -> Result<Stream, String> {
+    if std::path::Path::new(what).is_file() {
+        return Ok(Stream {
+            address: what.to_string(),
+            browser: None,
+        });
+    }
+    let target = if what.contains("://") {
+        what.to_string()
+    } else {
+        format!("ytsearch1:{what}")
+    };
+    #[rustfmt::skip]
+    let ask = [
+        "-q", "--no-warnings", "--no-playlist", "-f", FORMAT,
+        "--print", "url", "--print", "%(http_headers.User-Agent)s", &target,
+    ];
+    let mut found = launch::run("yt-dlp", &ask, true, None, 0)?;
+    let errors = log_lines("yt-dlp", found.errors, 20);
+    let mut said = String::new();
+    found
+        .output
+        .read_to_string(&mut said)
+        .map_err(|e| e.to_string())?;
+    let _ = errors.join();
+    stream_from(&said).ok_or_else(|| format!("yt-dlp found no stream for {target}"))
+}
+
+/// The stream yt-dlp printed: its address, then the browser to ask as.
+fn stream_from(said: &str) -> Option<Stream> {
+    let mut lines = said.lines().map(str::trim).filter(|l| !l.is_empty());
+    let address = lines.next().filter(|a| a.starts_with("http"))?.to_string();
+    let browser = lines.next().filter(|b| *b != "NA").map(str::to_string);
+    Some(Stream { address, browser })
 }
 
 /// Logs the first `most` lines a program writes about itself, as they come. The rest are read
@@ -150,53 +224,40 @@ fn log_lines(name: &'static str, from: File, most: usize) -> std::thread::JoinHa
     })
 }
 
-/// Plays `what` until it ends or is stopped. Whether any of it played.
-fn play(
-    session: &'static Host,
-    screen: u64,
-    what: &str,
-    length: Option<f64>,
-    flags: &Flags,
-) -> Result<bool, String> {
-    // A file on this computer plays as it is; anything else yt-dlp fetches from YouTube, a link
-    // or the first video words find, and hands to ffmpeg as it comes.
-    let file = std::path::Path::new(what).is_file();
-    let target = if file || what.contains("://") {
-        what.to_string()
-    } else {
-        format!("ytsearch1:{what}")
+/// Plays `video` until it ends or is stopped. Whether any of it played.
+fn play(session: &'static Host, screen: u64, video: Video, flags: &Flags) -> Result<bool, String> {
+    let found = match video.found {
+        Some(found) => found,
+        None => {
+            session.log(LogLevel::Info, &format!("PengTube: finding {}", video.what));
+            find(&video.what)?
+        }
     };
-    session.log(LogLevel::Info, &format!("PengTube: playing {target}"));
-    let fetch = [
-        "-q",
-        "--no-playlist",
-        "-f",
-        "18/b[height<=480]/b",
-        "-o",
-        "-",
-        &target,
-    ];
+    *flags.found.lock().unwrap_or_else(|e| e.into_inner()) = Some(found.clone());
+    if flags.stopped() {
+        return Ok(false);
+    }
+    session.log(
+        LogLevel::Info,
+        &format!("PengTube: playing from {:.1}s", video.from),
+    );
     let scale = format!("fps={FPS},scale={}:{}", VIDEO.0, VIDEO.1);
     let (rate, channels) = (RATE.to_string(), CHANNELS.to_string());
-    let input = if file { target.as_str() } else { "pipe:0" };
-    // The picture comes out of ffmpeg's output, the sound out of the first extra one.
+    let from = format!("{:.3}", video.from.max(0.0));
+    let online = found.address.starts_with("http");
+    let mut decode: Vec<&str> = vec!["-nostdin", "-loglevel", "error"];
+    if let Some(browser) = &found.browser {
+        decode.extend(["-user_agent", browser.as_str()]);
+    }
+    // ffmpeg jumps to `from` in the stream before it decodes, so a later start is quick.
     #[rustfmt::skip]
-    let decode = [
-        "-nostdin", "-loglevel", "error", "-i", input,
+    decode.extend([
+        "-ss", &from, "-i", &found.address,
         "-map", "0:v:0", "-vf", &scale, "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1",
         "-map", "0:a:0?", "-ac", &channels, "-ar", &rate, "-f", "f32le", "pipe:3",
-    ];
-    // yt-dlp's output is ffmpeg's input; a file goes to ffmpeg as it is.
-    let fetched = if file {
-        None
-    } else {
-        let fetched = launch::run("yt-dlp", &fetch, true, None, 0)?;
-        log_lines("yt-dlp", fetched.errors, 20);
-        Some(fetched.output)
-    };
-    let input = fetched.as_ref().map(AsFd::as_fd);
-    let decoded = launch::run("ffmpeg", &decode, false, input, 1)?;
-    drop(fetched);
+    ]);
+    // The picture comes out of ffmpeg's output, the sound out of the first extra one.
+    let decoded = launch::run("ffmpeg", &decode, online, None, 1)?;
     log_lines("ffmpeg", decoded.errors, 20);
     let out = decoded.output;
     let sound = decoded.extra.into_iter().next().ok_or("no sound")?;
@@ -221,7 +282,14 @@ fn play(
             }
         })
         .map_err(|e| e.to_string())?;
-    let shown = show_pictures(session, screen, frames, length, &clock, flags);
+    let shown = show_pictures(
+        session,
+        screen,
+        frames,
+        (video.from, video.length),
+        &clock,
+        flags,
+    );
     // The sound plays out before anything plays next.
     let _ = sound.join();
     Ok(shown > 0 || clock.written.load(Ordering::Acquire) > 0)
@@ -319,7 +387,7 @@ fn show_pictures(
     session: &Host,
     screen: u64,
     from: Receiver<Vec<u8>>,
-    length: Option<f64>,
+    (start, length): (f64, Option<f64>),
     clock: &Clock,
     flags: &Flags,
 ) -> u64 {
@@ -331,9 +399,22 @@ fn show_pictures(
     let mut barred = Vec::new();
     // The frame on the screen, when it is due, and whether it was painted turned.
     let mut last: Option<(Vec<u8>, f64, bool)> = None;
+    // Whether the picture on the screen has a press's glyph over it, and when it was painted.
+    let mut flashed = false;
+    let mut repainted = Instant::now();
+    // Paints a frame with the glyph of the last press over it; whether the glyph showed.
     let mut paint = |frame: &[u8], due: f64, turn: bool| {
+        barred.clear();
+        barred.extend_from_slice(frame);
+        if let Some(length) = length
+            && length > 0.0
+            && !turn
+        {
+            progress(&mut barred, VIDEO, (start + due) / length);
+        }
+        let flashed = glyph::draw_flash(&mut barred, VIDEO, Instant::now());
         if turn {
-            turn_to_fill(frame, VIDEO, &mut turned);
+            turn_to_fill(&barred, VIDEO, &mut turned);
             let (width, height) = SCREEN;
             let rect = (0, 0, width, height);
             session
@@ -341,25 +422,18 @@ fn show_pictures(
                 .paint_when(screen, 0, rect, &turned, 0, &when, home::NEEDED);
         } else {
             let rect = (VIDEO_AT.0, VIDEO_AT.1, VIDEO.0, VIDEO.1);
-            let frame = match length {
-                Some(length) if length > 0.0 => {
-                    barred.clear();
-                    barred.extend_from_slice(frame);
-                    progress(&mut barred, VIDEO, due / length);
-                    &barred[..]
-                }
-                _ => frame,
-            };
             session
                 .screens()
-                .paint_when(screen, 0, rect, frame, 0, &when, home::NEEDED);
+                .paint_when(screen, 0, rect, &barred, 0, &when, home::NEEDED);
         }
+        flashed
     };
     let clear = || session.screens().paint(screen, 0, (0, 0, 1, 1), &[]);
     // Until the first frame shows, the video's place shows PengTube loading it.
     let mut spinner = loading::Spinner::new(begun);
     let mut spun = false;
     let mut spun_turned = Vec::new();
+    let mut spun_frame = Vec::new();
     let mut started = false;
     let mut spin = |started: bool| {
         if started {
@@ -375,6 +449,10 @@ fn show_pictures(
         let Some(frame) = spinner.next(Instant::now()) else {
             return;
         };
+        spun_frame.clear();
+        spun_frame.extend_from_slice(frame);
+        glyph::draw_flash(&mut spun_frame, VIDEO, Instant::now());
+        let frame = &spun_frame[..];
         if flags.turned() {
             turn_to_fill(frame, VIDEO, &mut spun_turned);
             let rect = (0, 0, SCREEN.0, SCREEN.1);
@@ -411,13 +489,18 @@ fn show_pictures(
                 break;
             }
             if flags.paused() {
-                // Turning while paused turns the frame on the screen.
+                // Turning while paused turns the frame on the screen, and a press's glyph comes
+                // and goes over it.
                 let turn = flags.turned();
+                let now = Instant::now();
+                let flashing = (flashed || glyph::showing(now))
+                    && now.duration_since(repainted) >= loading::EVERY;
                 if let Some((frame, due, was)) = last.as_mut()
-                    && *was != turn
+                    && (*was != turn || flashing)
                     && painted
                 {
-                    paint(frame, *due, turn);
+                    flashed = paint(frame, *due, turn);
+                    repainted = now;
                     *was = turn;
                 }
                 spin(started);
@@ -439,7 +522,11 @@ fn show_pictures(
         let shown = flags.shown.load(Ordering::Acquire);
         if shown && !late {
             let turn = flags.turned();
-            paint(&frame, due, turn);
+            flashed = paint(&frame, due, turn);
+            repainted = Instant::now();
+            flags
+                .position
+                .store((start + due).to_bits(), Ordering::Release);
             last = Some((frame, due, turn));
             painted = true;
             started = true;
@@ -514,6 +601,41 @@ fn turn_to_fill(frame: &[u8], size: (u32, u32), out: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stream_is_read_from_what_yt_dlp_printed() {
+        let stream = |address: &str, browser: Option<&str>| Stream {
+            address: address.to_string(),
+            browser: browser.map(str::to_string),
+        };
+        let cases = [
+            (
+                "an address and a browser",
+                "https://v.example/a\nMozilla/5.0\n",
+                Some(stream("https://v.example/a", Some("Mozilla/5.0"))),
+            ),
+            (
+                "no browser asked for",
+                "https://v.example/a\nNA\n",
+                Some(stream("https://v.example/a", None)),
+            ),
+            (
+                "blank lines around",
+                "\n  https://v.example/a  \n\nMozilla/5.0\n",
+                Some(stream("https://v.example/a", Some("Mozilla/5.0"))),
+            ),
+            (
+                "only the address",
+                "https://v.example/a",
+                Some(stream("https://v.example/a", None)),
+            ),
+            ("not an address", "ERROR: unavailable\n", None),
+            ("nothing", "", None),
+        ];
+        for (name, said, want) in cases {
+            assert_eq!(stream_from(said), want, "{name}");
+        }
+    }
 
     #[test]
     fn the_bar_under_the_picture_is_red_as_far_as_it_has_played() {

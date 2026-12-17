@@ -9,8 +9,9 @@ use std::sync::{Mutex, OnceLock};
 use pengvin_mod::{Host, LogLevel};
 
 use crate::art::{self, Art};
+use crate::glyph::{self, Glyph};
 use crate::ui::{self, Action, App};
-use crate::{feed, home, player};
+use crate::{feed, home, player, tick};
 
 static APP: Mutex<Option<App>> = Mutex::new(None);
 /// Where the switches are saved.
@@ -38,11 +39,14 @@ pub struct Playing {
     pub player: Option<player::Player>,
     /// Paused because PengTube closed, to go on when it opens again.
     pub paused_by_closing: bool,
+    /// The video playing: its id, link and length, to start it again elsewhere in it.
+    now: Option<(String, String, Option<f64>)>,
 }
 
 pub static PLAYING: Mutex<Playing> = Mutex::new(Playing {
     player: None,
     paused_by_closing: false,
+    now: None,
 });
 
 /// Sets the screen up at load: `saved` is where the switches are kept.
@@ -230,6 +234,7 @@ pub fn closed(session: &Host) {
     TYPING.store(false, Ordering::Release);
     SLIDING.store(false, Ordering::Release);
     hold_keys(session);
+    tick::close(session);
     let background = {
         let mut guard = lock();
         let Some(app) = guard.as_mut() else {
@@ -283,11 +288,19 @@ pub fn pressed(session: &Host, presses: u8) -> bool {
         return false;
     };
     let mut close = false;
+    let mut did = false;
     for bit in 0..8 {
         let press = presses & (1 << bit);
         if press != 0 {
-            close |= act(app, |app| app.press(press));
+            close |= act(app, |app| {
+                let action = app.press(press);
+                did |= tick::ticks(&action);
+                action
+            });
         }
+    }
+    if did {
+        tick::play(session, ui::gain(app.volume));
     }
     hold_keys(session);
     redraw(session, app);
@@ -304,13 +317,22 @@ pub fn keys(session: &Host, keys: &[u8], shift: bool, typing: bool) {
         return;
     };
     let mut changed = false;
+    let mut did = false;
     for &vk in keys {
         let typing = typing && app.typing.is_some();
         if !typing && vk != ui::VK_SPACE && vk != ui::VK_R {
             continue;
         }
-        act(app, |app| app.key(vk, shift));
+        act(app, |app| {
+            let action = app.key(vk, shift);
+            // Typing makes no sound.
+            did |= !typing && tick::ticks(&action);
+            action
+        });
         changed = true;
+    }
+    if did {
+        tick::play(session, ui::gain(app.volume));
     }
     if changed {
         hold_keys(session);
@@ -344,24 +366,21 @@ fn act(app: &mut App, press: impl FnOnce(&mut App) -> Action) -> bool {
     match action {
         Action::None | Action::Redraw => {}
         Action::Search(query) => search(app, query),
-        Action::Play(index) => {
-            let Some(entry) = app.entries.get(index) else {
-                return false;
-            };
-            let link = format!("https://www.youtube.com/watch?v={}", entry.id);
-            let (id, seconds) = (entry.id.clone(), entry.seconds);
-            app.play(index);
-            let mut playing = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
-            // The old one stops before the new one starts.
-            playing.player = None;
-            playing.paused_by_closing = false;
-            let video = VIDEO.load(Ordering::Acquire);
-            let ended = Box::new(move || finished(&id));
-            let volume = ui::gain(app.volume);
-            let start = player::Player::start(video, link, app.turned, seconds, volume, ended);
-            playing.player = Some(start);
+        Action::Play(index) => play(app, index),
+        Action::Next(index) => {
+            glyph::flash(Glyph::Next);
+            play(app, index);
+        }
+        Action::Skip(by) => {
+            glyph::flash(if by < 0 { Glyph::Back } else { Glyph::Forward });
+            skip(app, f64::from(by));
         }
         Action::Pause => {
+            glyph::flash(if app.paused {
+                Glyph::Pause
+            } else {
+                Glyph::Play
+            });
             let playing = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(player) = &playing.player {
                 player.paused.store(app.paused, Ordering::Release);
@@ -393,6 +412,64 @@ fn act(app: &mut App, press: impl FnOnce(&mut App) -> Action) -> bool {
         more(app.searched.clone(), count);
     }
     false
+}
+
+/// Plays the feed's entry at `index`, stopping the one playing.
+fn play(app: &mut App, index: usize) {
+    let Some(entry) = app.entries.get(index) else {
+        return;
+    };
+    let link = format!("https://www.youtube.com/watch?v={}", entry.id);
+    let (id, length) = (entry.id.clone(), entry.seconds);
+    app.play(index);
+    let mut playing = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
+    // The old one stops before the new one starts.
+    playing.player = None;
+    playing.paused_by_closing = false;
+    let video = player::Video {
+        what: link.clone(),
+        found: None,
+        from: 0.0,
+        length,
+    };
+    playing.player = Some(start_player(app, video, id.clone()));
+    playing.now = Some((id, link, length));
+}
+
+/// Starts `video`, the one with `id`, as `app` has the switches.
+fn start_player(app: &App, video: player::Video, id: String) -> player::Player {
+    let screen = VIDEO.load(Ordering::Acquire);
+    let ended = Box::new(move || finished(&id));
+    player::Player::start(screen, video, app.turned, ui::gain(app.volume), ended)
+}
+
+/// Starts the video playing again `by` seconds on from where it is, or back if `by` is below 0.
+/// It plays on from there, even if it was paused.
+fn skip(app: &mut App, by: f64) {
+    let mut playing = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
+    let (Some(old), Some((id, link, length))) = (playing.player.take(), playing.now.clone()) else {
+        return;
+    };
+    let video = player::Video {
+        what: link,
+        found: old.found(),
+        from: skipped_to(old.position(), by, length),
+        length,
+    };
+    drop(old);
+    app.paused = false;
+    playing.paused_by_closing = false;
+    playing.player = Some(start_player(app, video, id));
+}
+
+/// Where a skip `by` seconds from `at` lands: not before the start, and with a second left
+/// before the end of a video `length` long.
+fn skipped_to(at: f64, by: f64, length: Option<f64>) -> f64 {
+    let to = (at + by).max(0.0);
+    match length {
+        Some(length) if length > 1.0 => to.min(length - 1.0),
+        _ => to,
+    }
 }
 
 /// The video `id` played to its end: the next in the feed plays.
@@ -527,6 +604,20 @@ mod tests {
             assert_eq!(focus_change(typing, holding), want, "{name}");
         }
     }
+    #[test]
+    fn a_skip_lands_inside_the_video() {
+        let cases = [
+            ("forward", 30.0, 10.0, Some(300.0), 40.0),
+            ("back", 30.0, -10.0, Some(300.0), 20.0),
+            ("not before the start", 4.0, -10.0, Some(300.0), 0.0),
+            ("a second before the end", 295.0, 10.0, Some(300.0), 299.0),
+            ("no length known", 295.0, 10.0, None, 305.0),
+        ];
+        for (name, at, by, length, want) in cases {
+            assert_eq!(skipped_to(at, by, length), want, "{name}");
+        }
+    }
+
     #[test]
     fn the_penguin_button_shows_every_search_once_before_any_again() {
         let mut deck = Deck::new(7);

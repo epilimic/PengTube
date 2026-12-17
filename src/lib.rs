@@ -9,6 +9,7 @@ mod app;
 mod art;
 mod draw;
 mod feed;
+mod glyph;
 mod home;
 mod launch;
 mod loading;
@@ -16,6 +17,7 @@ mod marquee;
 mod nav;
 mod player;
 mod steer;
+mod tick;
 mod ui;
 
 use std::path::Path;
