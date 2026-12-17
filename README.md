@@ -9,6 +9,7 @@ A YouTube app for the in-game phone, as a native PengVIn mod.
   PengTube loads but shows nothing on the phone.
 - [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) and `ffmpeg`, from your distribution's packages.
   YouTube often breaks older `yt-dlp` releases, so keep it up to date.
+- To paste links into the search box: `wl-clipboard` on Wayland, or `xclip` or `xsel` on X11.
 
 ## Install
 

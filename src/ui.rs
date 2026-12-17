@@ -80,8 +80,8 @@ const ROW: f32 = 124.0;
 const NEAR: usize = 5;
 /// A thumbnail's size on the screen: 16:9 as the phone shows it.
 pub const THUMB: (u32, u32) = (176, 112);
-/// The longest search.
-const LONGEST: usize = 80;
+/// The longest search, in characters: room for any YouTube link, with its tracking fields.
+pub const LONGEST: usize = 500;
 
 const WHITE: [u8; 4] = [249, 249, 249, 255];
 const GREY: [u8; 4] = [170, 170, 170, 255];
@@ -124,6 +124,8 @@ pub enum Action {
     Skip(i32),
     /// Play the feed's entry at this index, the one after the video playing.
     Next(usize),
+    /// Paste what the clipboard holds into the search box.
+    Paste,
 }
 
 /// The video's controls, in the order they sit.
@@ -460,6 +462,35 @@ impl App {
         Action::Redraw
     }
 
+    /// A key pressed with Ctrl held, while the search box takes typing: V pastes, Backspace clears
+    /// the box.
+    pub fn chord(&mut self, vk: u8) -> Action {
+        let Some(typing) = self.typing.as_mut() else {
+            return Action::None;
+        };
+        match vk {
+            VK_V => Action::Paste,
+            VK_BACKSPACE if !typing.is_empty() => {
+                typing.clear();
+                Action::Redraw
+            }
+            _ => Action::None,
+        }
+    }
+
+    /// Puts `text`, pasted, at the end of the search being typed, as one line and no longer than
+    /// [`LONGEST`] in all. Whether the box changed.
+    pub fn paste(&mut self, text: &str) -> bool {
+        let Some(typing) = self.typing.as_mut() else {
+            return false;
+        };
+        let text = crate::link::clean(text);
+        let room = LONGEST.saturating_sub(typing.chars().count());
+        let before = typing.len();
+        typing.extend(text.chars().take(room));
+        typing.len() != before
+    }
+
     /// A key pressed on the keyboard while nothing is typed: space pauses, R turns the video to
     /// fill the screen and back.
     pub fn key(&mut self, vk: u8, shift: bool) -> Action {
@@ -549,17 +580,12 @@ impl App {
         let size = SEARCH_TEXT;
         let (left, room) = search_text();
         let (shown, colour) = match &self.typing {
-            Some(typing) => {
-                // The end of what is typed shows, then the cursor.
-                let mut shown = format!("{typing}|");
-                while draw::width(draw::regular(), size, &shown) > room {
-                    shown.remove(0);
-                }
-                (shown, WHITE)
-            }
+            // The end of what is typed shows, then the cursor.
+            Some(typing) => (tail(size, &format!("{typing}|"), room), WHITE),
             None if self.query.is_empty() => ("Search".to_string(), GREY),
             None => {
-                let lines = draw::wrap(draw::regular(), size, &self.query, room, 1);
+                let shown = short_link(&self.query);
+                let lines = draw::wrap(draw::regular(), size, shown, room, 1);
                 (lines.into_iter().next().unwrap_or_default(), WHITE)
             }
         };
@@ -831,15 +857,59 @@ pub const VK_ENTER: u8 = 0x0d;
 pub const VK_ESCAPE: u8 = 0x1b;
 pub const VK_SPACE: u8 = 0x20;
 pub const VK_R: u8 = 0x52;
+pub const VK_V: u8 = 0x56;
 
-/// The character a key types, on a US layout: letters, digits, space and a little punctuation.
+/// As much of the end of `text` as fits in `room` at `size`.
+fn tail(size: f32, text: &str, room: f32) -> String {
+    let mut start = text.len();
+    for (at, _) in text.char_indices().rev() {
+        if draw::width(draw::regular(), size, &text[at..]) > room {
+            break;
+        }
+        start = at;
+    }
+    text[start..].to_string()
+}
+
+/// A search as the box shows it once searched: a link without its `https://www.`, and only as
+/// much as could ever fit, as the box cuts it to fit with an ellipsis.
+fn short_link(query: &str) -> &str {
+    let lower = query.get(..8).unwrap_or(query).to_ascii_lowercase();
+    let mut shown = query;
+    for scheme in ["https://", "http://"] {
+        if lower.starts_with(scheme) {
+            shown = &shown[scheme.len()..];
+        }
+    }
+    if shown
+        .get(..4)
+        .is_some_and(|w| w.eq_ignore_ascii_case("www."))
+    {
+        shown = &shown[4..];
+    }
+    let end = shown
+        .char_indices()
+        .nth(120)
+        .map_or(shown.len(), |(at, _)| at);
+    &shown[..end]
+}
+
+/// The character a key types, on a US layout: letters, digits, space and the punctuation words
+/// and links are written with.
 pub fn typed(vk: u8, shift: bool) -> Option<char> {
     let c = match vk {
         0x41..=0x5a if shift => vk as char,
         0x41..=0x5a => (vk as char).to_ascii_lowercase(),
         b'1' if shift => '!',
+        b'2' if shift => '@',
+        b'3' if shift => '#',
+        b'5' if shift => '%',
         b'7' if shift => '&',
+        b'9' if shift => '(',
+        b'0' if shift => ')',
         0x30..=0x39 => vk as char,
+        0xbb if shift => '+',
+        0xbb => '=',
         VK_SPACE => ' ',
         0xbd if shift => '_',
         0xbd => '-',
@@ -850,6 +920,7 @@ pub fn typed(vk: u8, shift: bool) -> Option<char> {
         0xbf if shift => '?',
         0xbf => '/',
         0xba if shift => ':',
+        0xba => ';',
         _ => return None,
     };
     Some(c)
@@ -1484,6 +1555,54 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_v_pastes_one_clean_line_up_to_the_longest_and_ctrl_backspace_clears() {
+        let mut app = app_with(3);
+        assert_eq!(app.chord(VK_V), Action::None, "not while not typing");
+        assert!(!app.paste("x"), "nothing to paste into");
+        app.spot = SEARCH_SPOT;
+        app.press(nav::ACCEPT);
+        app.chord(VK_BACKSPACE);
+        assert_eq!(app.typing.as_deref(), Some(""), "cleared");
+        assert_eq!(app.chord(VK_V), Action::Paste);
+        assert!(app.paste("  https://youtu.be/dQw4w9WgXcQ\r\n"));
+        assert_eq!(app.typing.as_deref(), Some("https://youtu.be/dQw4w9WgXcQ"));
+        assert_eq!(app.chord(b'X'), Action::None, "other chords type nothing");
+        app.chord(VK_BACKSPACE);
+        assert!(app.paste(&"a".repeat(2 * LONGEST)));
+        assert_eq!(
+            app.typing.as_ref().map(|t| t.chars().count()),
+            Some(LONGEST)
+        );
+        assert!(!app.paste("more"), "full");
+        assert_eq!(
+            app.key(b'A', false),
+            Action::None,
+            "typing stops at the longest too"
+        );
+        app.chord(VK_BACKSPACE);
+        app.paste("one\ntwo\u{1b}three");
+        assert_eq!(app.typing.as_deref(), Some("one two three"));
+    }
+
+    #[test]
+    fn a_long_link_shows_its_end_while_typed_and_its_start_once_searched() {
+        let link = format!("https://www.youtube.com/playlist?list={}", "x".repeat(400));
+        let mut app = app_with(3);
+        app.spot = SEARCH_SPOT;
+        app.press(nav::ACCEPT);
+        app.chord(VK_BACKSPACE);
+        app.paste(&link);
+        let (_, room) = search_text();
+        let shown = tail(SEARCH_TEXT, &format!("{link}|"), room);
+        assert!(shown.ends_with("xx|") && shown.len() < 60, "{shown}");
+        assert_eq!(app.key(VK_ENTER, false), Action::Search(link.clone()));
+        assert!(short_link(&link).starts_with("youtube.com/playlist?list=xx"));
+        assert!(short_link(&link).chars().count() <= 120);
+        assert_eq!(short_link("penguins"), "penguins");
+        app.draw(&draw::canvas(SCREEN.0, SCREEN.1, [0; 4]), None, None);
+    }
+
+    #[test]
     fn keys_type_what_a_us_keyboard_does() {
         let cases = [
             ('a', 0x41, false),
@@ -1492,6 +1611,12 @@ mod tests {
             ('&', 0x37, true),
             ('-', 0xbd, false),
             ('?', 0xbf, true),
+            ('/', 0xbf, false),
+            (':', 0xba, true),
+            ('=', 0xbb, false),
+            ('@', b'2', true),
+            ('#', b'3', true),
+            ('%', b'5', true),
             (' ', VK_SPACE, false),
         ];
         for (want, vk, shift) in cases {

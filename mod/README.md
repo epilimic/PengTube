@@ -4,12 +4,12 @@ YouTube on your in-game phone. Watch some penguins or search for anything you wa
 
 ## Needs
 
-`yt-dlp` and `ffmpeg`, from your system's packages.
+`yt-dlp` and `ffmpeg`, from your system's packages. To paste links, `wl-clipboard` (Wayland) or `xclip` or `xsel` (X11).
 
 ## Features
 
 - **Search YouTube** right from the phone, with thumbnails.
-- **Playlists**: paste a YouTube or YouTube Music playlist, album or mix link, or just its id, into the search box to play through it.
+- **Paste any YouTube link** into the search box with Ctrl+V: a video (watch, youtu.be, Shorts, live, embed) plays straight away; a playlist, mix, album or channel (@handle, /c/, /user/, /channel/) fills the feed. YouTube Music links work too, and so do a playlist's or channel's id on its own.
 - **Penguin button**: the penguin icon beside the search box, performs a random penguin search.
 - **Autoplay**: when a video ends, the next one starts. Switch it off at the top.
 - **Play in BG**: switch it on at the top, then put the phone away and keep listening.
@@ -28,6 +28,8 @@ YouTube on your in-game phone. Watch some penguins or search for anything you wa
 | Space | X | Pause or play |
 | R | Y | Full screen, and back |
 | Esc or Backspace | B | Back, leave the search box, or close PengTube |
+| Ctrl+V | | Paste into the search box |
+| Ctrl+Backspace | | Clear the search box |
 
 Typing a search needs a keyboard.
 
