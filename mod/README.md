@@ -13,6 +13,7 @@ YouTube on your in-game phone. Watch some penguins or search for anything you wa
 - **Autoplay**: when a video ends, the next one starts. Switch it off at the top.
 - **Play in BG**: switch it on at the top, then put the phone away and keep listening.
 - **Volume**: choose the slider at the top to adjust.
+- **Video controls**: pause/play, scrub << or >> by 10 sec, play next.
 - **Full screen**: turn the video sideways to fill the whole phone.
 - **Now playing**: the video's title scrolls under the search box.
 - PengTube opens just as you left it.
