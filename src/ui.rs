@@ -19,19 +19,28 @@ const HEADER: Rect = Rect {
     width: 492.0,
     height: 52.0,
 };
-/// The switches, side by side under the name pill: play on once closed, and play the next.
+/// The switches and the volume, side by side under the name pill: play on once closed, play the
+/// next, and how loud.
 const BACKGROUND_SWITCH: Rect = Rect {
     x: 16.0,
     y: 66.0,
-    width: 234.0,
+    width: 152.0,
     height: 30.0,
 };
 const AUTOPLAY_SWITCH: Rect = Rect {
-    x: 262.0,
+    x: 180.0,
     y: 66.0,
-    width: 234.0,
+    width: 152.0,
     height: 30.0,
 };
+const VOLUME_SLIDER: Rect = Rect {
+    x: 344.0,
+    y: 66.0,
+    width: 152.0,
+    height: 30.0,
+};
+/// The volume's steps, from silent to full.
+pub const LOUDEST: u8 = 10;
 const SEARCH: Rect = Rect {
     x: 16.0,
     y: 100.0,
@@ -96,15 +105,18 @@ pub enum Action {
     Background(bool),
     /// Whether the next video plays when one ends, switched.
     Autoplay(bool),
+    /// The volume, turned to this step.
+    Volume(u8),
 }
 
-/// Where the highlight can be: the two switches side by side, the penguin button and the search
-/// box side by side, or a row of the feed.
+/// Where the highlight can be: the two switches and the volume side by side, the penguin button
+/// and the search box side by side, or a row of the feed.
 const BACKGROUND_SPOT: usize = 0;
 const AUTOPLAY_SPOT: usize = 1;
-const PENGUIN_SPOT: usize = 2;
-const SEARCH_SPOT: usize = 3;
-const FIRST_ROW: usize = 4;
+const VOLUME_SPOT: usize = 2;
+const PENGUIN_SPOT: usize = 3;
+const SEARCH_SPOT: usize = 4;
+const FIRST_ROW: usize = 5;
 
 pub struct App {
     pub query: String,
@@ -132,10 +144,12 @@ pub struct App {
     pub turned: bool,
     pub background: bool,
     pub autoplay: bool,
+    /// How loud, from 0, silent, to [`LOUDEST`].
+    pub volume: u8,
 }
 
 impl App {
-    pub fn new(query: String, background: bool, autoplay: bool) -> App {
+    pub fn new(query: String, background: bool, autoplay: bool, volume: u8) -> App {
         App {
             query,
             typing: None,
@@ -153,6 +167,7 @@ impl App {
             turned: false,
             background,
             autoplay,
+            volume: volume.min(LOUDEST),
         }
     }
 
@@ -311,6 +326,20 @@ impl App {
             nav::LEFT if self.spot == AUTOPLAY_SPOT => self.spot = BACKGROUND_SPOT,
             nav::LEFT if self.spot == SEARCH_SPOT => self.spot = PENGUIN_SPOT,
             nav::RIGHT if self.spot == BACKGROUND_SPOT => self.spot = AUTOPLAY_SPOT,
+            nav::RIGHT if self.spot == AUTOPLAY_SPOT => self.spot = VOLUME_SPOT,
+            // On the volume, left and right turn it down and up; down leaves it.
+            nav::LEFT | nav::RIGHT if self.spot == VOLUME_SPOT => {
+                let turned = if press == nav::LEFT {
+                    self.volume.saturating_sub(1)
+                } else {
+                    (self.volume + 1).min(LOUDEST)
+                };
+                if turned == self.volume {
+                    return Action::None;
+                }
+                self.volume = turned;
+                return Action::Volume(turned);
+            }
             nav::RIGHT if self.spot == PENGUIN_SPOT => self.spot = SEARCH_SPOT,
             nav::ACCEPT => {
                 return match self.spot {
@@ -460,6 +489,13 @@ impl App {
         for (rect, words, on, spot) in spots {
             draw_switch(canvas, rect, words, on, self.spot == spot);
         }
+        draw_slider(
+            canvas,
+            VOLUME_SLIDER,
+            "Volume",
+            self.volume,
+            self.spot == VOLUME_SPOT,
+        );
     }
 
     fn draw_feed(&self, canvas: &mut Art) {
@@ -592,6 +628,46 @@ fn draw_switch(canvas: &mut Art, rect: Rect, words: &str, on: bool, selected: bo
     }
 }
 
+/// A slider in `rect`: its words, then a track filled red up to `step` of [`LOUDEST`] with the knob
+/// there, both centred, and outlined when `selected`.
+fn draw_slider(canvas: &mut Art, rect: Rect, words: &str, step: u8, selected: bool) {
+    let all = (0, i64::from(SCREEN.1));
+    let size = 18.0;
+    let (wide, gap, track_width) = (draw::width(draw::regular(), size, words), 12.0, 56.0);
+    let left = rect.x + (rect.width - wide - gap - track_width) / 2.0;
+    let at = (left, rect.y + rect.height / 2.0 + 6.0);
+    draw::text(canvas, draw::regular(), size, words, at, WHITE, all);
+    let track = Rect {
+        x: left + wide + gap,
+        y: rect.y + (rect.height - 6.0) / 2.0,
+        width: track_width,
+        height: 6.0,
+    };
+    draw::fill(canvas, track, 3.0, [90, 90, 90, 255]);
+    // The knob's middle goes from one end of the track to the other, its edges staying on it.
+    let middle = 9.0 + (track.width - 18.0) * f32::from(step) / f32::from(LOUDEST);
+    let filled = Rect {
+        width: middle,
+        ..track
+    };
+    draw::fill(canvas, filled, 3.0, RED);
+    let knob = Rect {
+        x: track.x + middle - 9.0,
+        y: rect.y + (rect.height - 18.0) / 2.0,
+        width: 18.0,
+        height: 18.0,
+    };
+    draw::fill(canvas, knob, 9.0, WHITE);
+    if selected {
+        draw::outline(canvas, rect, rect.height / 2.0, 2.5, WHITE);
+    }
+}
+
+/// How loud a volume step plays: its share of full, squared, as loudness is heard.
+pub fn gain(step: u8) -> f32 {
+    (f32::from(step.min(LOUDEST)) / f32::from(LOUDEST)).powi(2)
+}
+
 pub const VK_BACKSPACE: u8 = 0x08;
 pub const VK_ENTER: u8 = 0x0d;
 pub const VK_ESCAPE: u8 = 0x1b;
@@ -689,7 +765,7 @@ mod tests {
     }
 
     fn app_with(rows: usize) -> App {
-        let mut app = App::new("penguins".into(), false, true);
+        let mut app = App::new("penguins".into(), false, true, LOUDEST);
         app.found((0..rows).map(|n| entry(&n.to_string())).collect());
         app
     }
@@ -701,10 +777,17 @@ mod tests {
             ("right to autoplay", bg, nav::RIGHT, auto),
             ("left back to play in BG", auto, nav::LEFT, bg),
             ("not past play in BG", bg, nav::LEFT, bg),
-            ("not past autoplay", auto, nav::RIGHT, auto),
+            ("right to the volume", auto, nav::RIGHT, VOLUME_SPOT),
             ("nothing above the switches", auto, nav::UP, auto),
+            (
+                "nothing above the volume",
+                VOLUME_SPOT,
+                nav::UP,
+                VOLUME_SPOT,
+            ),
             ("down from play in BG", bg, nav::DOWN, SEARCH_SPOT),
             ("down from autoplay", auto, nav::DOWN, SEARCH_SPOT),
+            ("down from the volume", VOLUME_SPOT, nav::DOWN, SEARCH_SPOT),
             ("up from the penguin button", PENGUIN_SPOT, nav::UP, bg),
             ("up from the search box", SEARCH_SPOT, nav::UP, auto),
             (
@@ -821,6 +904,36 @@ mod tests {
         app.play(2);
         app.autoplay = false;
         assert_eq!(app.after("2"), None, "not with autoplay off");
+    }
+
+    #[test]
+    fn left_and_right_on_the_volume_turn_it_down_and_up_as_far_as_it_goes() {
+        let cases = [
+            ("down a step", 6, nav::LEFT, 5, Action::Volume(5)),
+            ("up a step", 6, nav::RIGHT, 7, Action::Volume(7)),
+            ("not below silent", 0, nav::LEFT, 0, Action::None),
+            ("not above full", LOUDEST, nav::RIGHT, LOUDEST, Action::None),
+        ];
+        for (name, volume, press, want, action) in cases {
+            let mut app = App::new("penguins".into(), false, true, volume);
+            app.spot = VOLUME_SPOT;
+            assert_eq!(app.press(press), action, "{name}");
+            assert_eq!((app.volume, app.spot), (want, VOLUME_SPOT), "{name}");
+        }
+        assert_eq!(
+            App::new("x".into(), false, true, 200).volume,
+            LOUDEST,
+            "a saved step past full"
+        );
+    }
+
+    #[test]
+    fn the_volume_plays_silent_to_full_and_louder_at_each_step() {
+        assert_eq!((gain(0), gain(LOUDEST)), (0.0, 1.0));
+        for step in 1..=LOUDEST {
+            assert!(gain(step) > gain(step - 1), "step {step} is louder");
+        }
+        assert!(gain(LOUDEST / 2) < 0.5, "half way plays quieter than half");
     }
 
     #[test]

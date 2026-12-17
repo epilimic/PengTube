@@ -54,6 +54,7 @@ pub fn start(
     let query = random_penguins("").to_string();
     let background = setting(&text, "background").is_some_and(|v| v == "on");
     let autoplay = setting(&text, "autoplay").is_none_or(|v| v != "off");
+    let volume = saved_volume(&text);
     let _ = SAVED.set(saved);
     let _ = BACKDROP.set(backdrop);
     let _ = PILL.set(pill.map(fit_pill));
@@ -61,7 +62,7 @@ pub fn start(
     let _ = ICON.set(art::resize(icon, width, height));
     SCREEN.store(screen, Ordering::Release);
     VIDEO.store(video, Ordering::Release);
-    *lock() = Some(App::new(query, background, autoplay));
+    *lock() = Some(App::new(query, background, autoplay, volume));
 }
 
 fn lock() -> std::sync::MutexGuard<'static, Option<App>> {
@@ -140,15 +141,23 @@ fn setting(text: &str, name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// The volume step saved in `text`: full unless a step is saved, and no louder than full.
+fn saved_volume(text: &str) -> u8 {
+    setting(text, "volume")
+        .and_then(|v| v.parse::<u8>().ok())
+        .map_or(ui::LOUDEST, |v| v.min(ui::LOUDEST))
+}
+
 fn save(app: &App) {
     let Some(path) = SAVED.get() else {
         return;
     };
     let on = |on: bool| if on { "on" } else { "off" };
     let text = format!(
-        "background = {}\nautoplay = {}\n",
+        "background = {}\nautoplay = {}\nvolume = {}\n",
         on(app.background),
-        on(app.autoplay)
+        on(app.autoplay),
+        app.volume
     );
     let _ = std::fs::write(path, text);
 }
@@ -312,7 +321,8 @@ fn act(app: &mut App, press: impl FnOnce(&mut App) -> Action) -> bool {
             playing.paused_by_closing = false;
             let video = VIDEO.load(Ordering::Acquire);
             let ended = Box::new(move || finished(&id));
-            let start = player::Player::start(video, link, app.turned, seconds, ended);
+            let volume = ui::gain(app.volume);
+            let start = player::Player::start(video, link, app.turned, seconds, volume, ended);
             playing.player = Some(start);
         }
         Action::Pause => {
@@ -328,6 +338,15 @@ fn act(app: &mut App, press: impl FnOnce(&mut App) -> Action) -> bool {
             }
         }
         Action::Background(_) | Action::Autoplay(_) => save(app),
+        Action::Volume(step) => {
+            let playing = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(player) = &playing.player {
+                let gain = ui::gain(step);
+                player.volume.store(gain.to_bits(), Ordering::Release);
+            }
+            drop(playing);
+            save(app);
+        }
         Action::Penguins => {
             app.query = random_penguins(&app.query).to_string();
             search(app, app.query.clone());
@@ -473,6 +492,19 @@ mod tests {
                 assert!(seen.insert(next), "round {round}: {next} came twice");
                 last = next;
             }
+        }
+    }
+
+    #[test]
+    fn the_saved_volume_is_read_back_full_unless_a_step_is_saved() {
+        let cases = [
+            ("a step", "volume = 3\n", 3),
+            ("none saved", "background = on\n", ui::LOUDEST),
+            ("past full", "volume = 40\n", ui::LOUDEST),
+            ("not a step", "volume = loud\n", ui::LOUDEST),
+        ];
+        for (name, text, want) in cases {
+            assert_eq!(saved_volume(text), want, "{name}");
         }
     }
 

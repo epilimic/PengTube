@@ -6,7 +6,7 @@
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::os::fd::AsFd;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -36,6 +36,8 @@ pub struct Player {
     pub paused: Arc<AtomicBool>,
     pub shown: Arc<AtomicBool>,
     pub turned: Arc<AtomicBool>,
+    /// How loud the sound plays, from 0 to 1, as the bits of an `f32`.
+    pub volume: Arc<AtomicU32>,
 }
 
 impl Drop for Player {
@@ -51,6 +53,7 @@ struct Flags {
     paused: Arc<AtomicBool>,
     shown: Arc<AtomicBool>,
     turned: Arc<AtomicBool>,
+    volume: Arc<AtomicU32>,
 }
 
 impl Flags {
@@ -65,6 +68,10 @@ impl Flags {
     fn turned(&self) -> bool {
         self.turned.load(Ordering::Acquire)
     }
+
+    fn volume(&self) -> f32 {
+        f32::from_bits(self.volume.load(Ordering::Acquire))
+    }
 }
 
 /// The sound played so far, in samples of one channel, for the pictures to follow.
@@ -77,12 +84,14 @@ struct Clock {
 impl Player {
     /// Starts playing `what`: a file, a link, or words to search for. `screen` paints the picture,
     /// `turned` to fill the screen. `length`, in seconds, fills a bar under the picture as it
-    /// plays. `ended` is called if it plays to its end without being stopped.
+    /// plays. `volume`, from 0 to 1, is how loud. `ended` is called if it plays to its end without
+    /// being stopped.
     pub fn start(
         screen: u64,
         what: String,
         turned: bool,
         length: Option<f64>,
+        volume: f32,
         ended: Box<dyn FnOnce() + Send>,
     ) -> Player {
         let player = Player {
@@ -90,12 +99,14 @@ impl Player {
             paused: Arc::new(AtomicBool::new(false)),
             shown: Arc::new(AtomicBool::new(true)),
             turned: Arc::new(AtomicBool::new(turned)),
+            volume: Arc::new(AtomicU32::new(volume.to_bits())),
         };
         let flags = Flags {
             stop: Arc::clone(&player.stop),
             paused: Arc::clone(&player.paused),
             shown: Arc::clone(&player.shown),
             turned: Arc::clone(&player.turned),
+            volume: Arc::clone(&player.volume),
         };
         let spawned = std::thread::Builder::new()
             .name("pengtube-player".into())
@@ -234,7 +245,8 @@ fn read_ahead(mut from: File, size: usize, most: usize) -> Receiver<Vec<u8>> {
 
 /// Copies the decoded sound into a mod audio stream, keeping [`AHEAD`] of it queued.
 fn feed_sound(session: &Host, from: Receiver<Vec<u8>>, clock: &Clock, flags: &Flags) {
-    let Some(stream) = session.audio().stream_open(RATE, CHANNELS, 1.0) else {
+    let mut volume = flags.volume();
+    let Some(stream) = session.audio().stream_open(RATE, CHANNELS, volume) else {
         session.log(
             LogLevel::Info,
             "PengTube: PengVIn gave no audio stream; playing without sound",
@@ -258,6 +270,10 @@ fn feed_sound(session: &Host, from: Receiver<Vec<u8>>, clock: &Clock, flags: &Fl
         );
         let mut rest = &samples[..];
         while !rest.is_empty() && !flags.stopped() {
+            if flags.volume() != volume {
+                volume = flags.volume();
+                session.audio().stream_set_volume(stream, volume);
+            }
             if flags.paused() || session.audio().stream_queued(stream) > ahead {
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
