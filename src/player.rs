@@ -195,7 +195,7 @@ fn find(what: &str) -> Result<Stream, String> {
     #[rustfmt::skip]
     let ask = [
         "-q", "--no-warnings", "--no-playlist", "-f", FORMAT,
-        "--print", "url", "--print", "%(http_headers.User-Agent)s", &target,
+        "--print", "url", "--print", "%(http_headers.User-Agent)s", "--", &target,
     ];
     let mut found = launch::run("yt-dlp", &ask, true, None, 0)?;
     let errors = log_lines("yt-dlp", found.errors, 20);

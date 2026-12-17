@@ -12,6 +12,7 @@ mod feed;
 mod glyph;
 mod home;
 mod launch;
+mod link;
 mod loading;
 mod marquee;
 mod nav;
@@ -553,10 +554,11 @@ fn on_keys(held: &[u8]) {
         return;
     }
     let shift = held.iter().any(|vk| matches!(vk, 0x10 | 0xa0 | 0xa1));
+    let ctrl = held.iter().any(|vk| matches!(vk, 0x11 | 0xa2 | 0xa3));
     let Some(session) = SESSION.get() else {
         return;
     };
-    app::keys(session, &pressed, shift, typing);
+    app::keys(session, &pressed, shift, ctrl, typing);
 }
 
 fn captures(vk: u8) -> bool {

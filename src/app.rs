@@ -11,7 +11,7 @@ use pengvin_mod::{Host, LogLevel};
 use crate::art::{self, Art};
 use crate::glyph::{self, Glyph};
 use crate::ui::{self, Action, App};
-use crate::{feed, home, player, tick};
+use crate::{feed, home, launch, player, tick};
 
 static APP: Mutex<Option<App>> = Mutex::new(None);
 /// Where the switches are saved.
@@ -405,7 +405,7 @@ pub fn pressed(session: &Host, presses: u8) -> bool {
 /// typing before this poll (`typing`), otherwise space pauses. Keys PengTube takes from the title
 /// as arrows and accept come through [`pressed`] too, and are not handled again here unless
 /// typing.
-pub fn keys(session: &Host, keys: &[u8], shift: bool, typing: bool) {
+pub fn keys(session: &Host, keys: &[u8], shift: bool, ctrl: bool, typing: bool) {
     let mut guard = lock();
     let Some(app) = guard.as_mut() else {
         return;
@@ -418,7 +418,11 @@ pub fn keys(session: &Host, keys: &[u8], shift: bool, typing: bool) {
             continue;
         }
         act(app, |app| {
-            let action = app.key(vk, shift);
+            let action = if ctrl && typing {
+                app.chord(vk)
+            } else {
+                app.key(vk, shift)
+            };
             // Typing makes no sound.
             did |= !typing && tick::ticks(&action);
             action
@@ -432,6 +436,51 @@ pub fn keys(session: &Host, keys: &[u8], shift: bool, typing: bool) {
         hold_keys(session);
         redraw(session, app);
     }
+}
+
+/// Reads the clipboard, away from the title's thread, and pastes it into the search box if it is
+/// still taking typing. Programs that read Wayland's clipboard and X's are tried in turn; the
+/// first to give text wins.
+fn paste() {
+    std::thread::spawn(|| {
+        let Some(session) = crate::session() else {
+            return;
+        };
+        let readers: [&[&str]; 3] = [
+            &["wl-paste", "--no-newline", "--type", "text/plain"],
+            &["xclip", "-selection", "clipboard", "-out"],
+            &["xsel", "--clipboard", "--output"],
+        ];
+        let text = readers.iter().find_map(|words| clipboard(words));
+        let Some(text) = text else {
+            session.log(
+                LogLevel::Info,
+                "PengTube: cannot paste: no clipboard reader worked (wl-paste, xclip or xsel)",
+            );
+            return;
+        };
+        let mut guard = lock();
+        let Some(app) = guard.as_mut() else {
+            return;
+        };
+        if app.paste(&text) {
+            redraw(session, app);
+        }
+    });
+}
+
+/// What the clipboard reader `words` gives, if it starts and gives any text. It runs without the
+/// network, and no more than a little past the longest search is read.
+fn clipboard(words: &[&str]) -> Option<String> {
+    use std::io::Read;
+    let (program, args) = words.split_first()?;
+    let started = launch::run(program, args, false, None, 0).ok()?;
+    let mut bytes = Vec::new();
+    let most = (ui::LONGEST * 4 + 64) as u64;
+    let _ = started.output.take(most).read_to_end(&mut bytes);
+    let text = String::from_utf8_lossy(&bytes);
+    let text = crate::link::clean(&text);
+    (!text.is_empty()).then_some(text)
 }
 
 /// While the search box takes typing, PengTube holds the keys so other mods' hotkeys don't fire
@@ -500,6 +549,7 @@ fn act(app: &mut App, press: impl FnOnce(&mut App) -> Action) -> bool {
             app.query = random_penguins(&app.query).to_string();
             search(app, app.query.clone());
         }
+        Action::Paste => paste(),
         Action::Close => return true,
     }
     if let Some(count) = app.ask_more() {
@@ -513,7 +563,7 @@ fn play(app: &mut App, index: usize) {
     let Some(entry) = app.entries.get(index) else {
         return;
     };
-    let link = format!("https://www.youtube.com/watch?v={}", entry.id);
+    let link = crate::link::watch(&entry.id);
     let (id, length) = (entry.id.clone(), entry.seconds);
     app.play(index);
     let mut playing = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
@@ -587,8 +637,15 @@ fn finished(id: &str) {
 fn search(app: &mut App, query: String) {
     let this = SEARCHES.fetch_add(1, Ordering::AcqRel) + 1;
     app.found(Vec::new());
-    app.note = Some("Searching…".to_string());
     app.searched = query.clone();
+    let target = crate::link::target(&query);
+    if let crate::link::Target::Unopenable(why) = target {
+        app.note = Some(why.to_string());
+        return;
+    }
+    // A video's link plays as soon as it is found.
+    let video = matches!(target, crate::link::Target::Video(_));
+    app.note = Some("Searching…".to_string());
     std::thread::spawn(move || {
         let Some(session) = crate::session() else {
             return;
@@ -604,7 +661,12 @@ fn search(app: &mut App, query: String) {
                 return;
             }
             match found {
-                Ok(entries) => app.found(entries),
+                Ok(entries) => {
+                    app.found(entries);
+                    if video && app.entries.len() == 1 {
+                        play(app, 0);
+                    }
+                }
                 Err(e) => {
                     session.log(LogLevel::Info, &format!("PengTube: cannot search: {e}"));
                     app.found(Vec::new());

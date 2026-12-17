@@ -1,10 +1,12 @@
-//! Finding videos: yt-dlp lists what a search finds without fetching the videos, and ffmpeg fetches
-//! each one's thumbnail at the size the feed shows it.
+//! Finding videos: yt-dlp lists what a search, or a playlist pasted into the search box, holds
+//! without fetching the videos, and ffmpeg fetches each one's thumbnail at the size the feed shows
+//! it.
 
 use std::io::Read;
 
 use crate::art::Art;
 use crate::launch;
+use crate::link::{self, Target};
 use crate::ui::{Entry, THUMB};
 
 /// How many more videos the feed asks for each time: the first when searching, then more as the
@@ -13,15 +15,38 @@ pub const PAGE: usize = 20;
 /// The most videos a search shows: yt-dlp lists a search from its start each time, so each page
 /// takes longer than the one before.
 pub const MOST: usize = 100;
+/// The most videos a playlist shows: YouTube lists a playlist a hundred at a time, so its pages
+/// cost far less than a search's.
+pub const PLAYLIST_MOST: usize = 1000;
 
-/// The first `count` videos `query` finds on YouTube, without thumbnails yet.
+/// The most videos the feed shows for `query`: a list's, unless it is words to search for.
+pub fn most(query: &str) -> usize {
+    match link::target(query) {
+        Target::Search(_) => MOST,
+        _ => PLAYLIST_MOST,
+    }
+}
+
+/// The first `count` videos `query` finds on YouTube, without thumbnails yet: those of the
+/// playlist, mix, album or channel it links to, or the one video.
 pub fn search(query: &str, count: usize) -> Result<Vec<Entry>, String> {
-    let target = format!("ytsearch{count}:{query}");
+    let end = count.to_string();
+    let (target, one) = match link::target(query) {
+        Target::Search(words) => (format!("ytsearch{count}:{words}"), "--yes-playlist"),
+        Target::List(address) => (address, "--yes-playlist"),
+        Target::Video(address) => (address, "--no-playlist"),
+        Target::Unopenable(why) => return Err(why.to_string()),
+    };
+    // What to search for, or where, comes last, after `--`, so yt-dlp reads it as nothing else.
     let args = [
         "--flat-playlist",
+        one,
         "--no-warnings",
+        "--playlist-end",
+        &end,
         "--print",
-        "%(id)s\t%(title)s\t%(channel,uploader)s\t%(duration)s",
+        "%(id)s\t%(title)s\t%(channel,uploader,playlist_channel,playlist_uploader)s\t%(duration)s",
+        "--",
         &target,
     ];
     let launch::Started {
@@ -50,18 +75,27 @@ fn entries(text: &str) -> Vec<Entry> {
     text.lines()
         .filter_map(|line| {
             let mut fields = line.split('\t');
+            // Only a video's id goes on into the addresses its thumbnail and stream come from.
             let id = fields.next()?.trim();
-            if id.is_empty() || id == "NA" {
+            if !link::is_video_id(id) {
                 return None;
             }
-            let title = fields.next().unwrap_or_default().to_string();
-            let channel = fields.next().unwrap_or_default();
-            let channel = if channel == "NA" { "" } else { channel };
+            let title = link::clean(fields.next().unwrap_or_default());
+            // A playlist keeps the place of a video taken down or made private.
+            if title == "[Private video]" || title == "[Deleted video]" {
+                return None;
+            }
+            let channel = link::clean(fields.next().unwrap_or_default());
+            let channel = if channel == "NA" {
+                String::new()
+            } else {
+                channel
+            };
             let seconds = fields.next().and_then(|s| s.trim().parse::<f64>().ok());
             Some(Entry {
                 id: id.to_string(),
                 title,
-                channel: channel.to_string(),
+                channel,
                 length: seconds.map(length).unwrap_or_default(),
                 seconds,
                 thumb: None,
@@ -127,18 +161,22 @@ mod tests {
 
     #[test]
     fn yt_dlp_s_lines_become_the_feed() {
-        let text = "abc\tA title\tA channel\t245.0\n\
-                    def\tLong one\tNA\t3723\n\
-                    ghi\tLive\tSomeone\tNA\n\
-                    NA\tbroken\tx\t1\n";
+        let text = "abcdefghijk\tA title\tA channel\t245.0\n\
+                    def-_012345\tLong one\tNA\t3723\n\
+                    ghi45678901\tLive\tSome\u{1b}one\tNA\n\
+                    NA\tbroken\tx\t1\n\
+                    short\tnot a video's id\tx\t1\n\
+                    https://x\tnot a video's id\tx\t1\n\
+                    jklmnopqrst\t[Private video]\tNA\tNA\n\
+                    mnopqrstuvw\t[Deleted video]\tNA\tNA\n";
         let got: Vec<(String, String, String, String)> = entries(text)
             .into_iter()
             .map(|e| (e.id, e.title, e.channel, e.length))
             .collect();
         let want = [
-            ("abc", "A title", "A channel", "4:05"),
-            ("def", "Long one", "", "1:02:03"),
-            ("ghi", "Live", "Someone", ""),
+            ("abcdefghijk", "A title", "A channel", "4:05"),
+            ("def-_012345", "Long one", "", "1:02:03"),
+            ("ghi45678901", "Live", "Some one", ""),
         ]
         .map(|(a, b, c, d)| (a.into(), b.into(), c.into(), d.into()));
         assert_eq!(got, want);
