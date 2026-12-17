@@ -41,8 +41,9 @@ PengTube's log is `.pengvin/logs/PengTube.log` in the mods folder.
 `mod.toml` and the in-game `README.md` sit at the top of the repository so the launcher can build
 PengTube from a link. Keep `version` in `mod.toml` the same as in `Cargo.toml`; a test checks it.
 
-`vendor/pengvin-mod` is a copy of PengVIn's mod SDK (mod ABI v1.4), because PengVIn's own repository
-isn't public. Refresh it from PengVIn's `crates/pengvin-mod` when the ABI changes.
+PengTube builds against `pengvin-sdk`, the public copy of PengVIn's mod SDK on Radicle
+(`rad:zxHwvJLY7bLvyEcEKrSHoU3uhKys`), pinned to a release commit in `Cargo.toml`. To move to a new
+release, change that `rev`.
 
 ## Build from source
 

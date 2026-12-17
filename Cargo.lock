@@ -135,6 +135,7 @@ dependencies = [
 [[package]]
 name = "pengvin-mod"
 version = "0.2.3"
+source = "git+https://seed.radicle.garden/zxHwvJLY7bLvyEcEKrSHoU3uhKys.git?rev=50ffc4e2de5d43057231b88b68920f9e9e1215f7#50ffc4e2de5d43057231b88b68920f9e9e1215f7"
 
 [[package]]
 name = "png"
