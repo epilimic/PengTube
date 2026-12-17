@@ -286,7 +286,7 @@ impl App {
         self.entries
             .extend(found.into_iter().filter(|e| !had.contains(&e.id)));
         self.loading = false;
-        self.ended = self.entries.len() == start || self.asked >= feed::MOST;
+        self.ended = self.entries.len() == start || self.asked >= feed::most(&self.searched);
         start..self.entries.len()
     }
 

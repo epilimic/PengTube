@@ -9,6 +9,7 @@ YouTube on your in-game phone. Watch some penguins or search for anything you wa
 ## Features
 
 - **Search YouTube** right from the phone, with thumbnails.
+- **Playlists**: paste a YouTube or YouTube Music playlist, album or mix link, or just its id, into the search box to play through it.
 - **Penguin button**: the penguin icon beside the search box, performs a random penguin search.
 - **Autoplay**: when a video ends, the next one starts. Switch it off at the top.
 - **Play in BG**: switch it on at the top, then put the phone away and keep listening.
