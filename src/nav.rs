@@ -22,7 +22,7 @@ const OPEN_ONLY: u8 = BACK | PAUSE | TURN;
 
 /// Up or down held while PengTube is open presses again after [`HOLD_AFTER`], then every
 /// [`HOLD_EVERY`], so a list scrolls without pressing each row. Left or right does too when it
-/// was first pressed on a slider.
+/// was first pressed on a slider that took it.
 pub const HOLD_AFTER: Duration = Duration::from_millis(400);
 pub const HOLD_EVERY: Duration = Duration::from_millis(90);
 

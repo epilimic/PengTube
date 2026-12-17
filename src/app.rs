@@ -26,7 +26,7 @@ pub static VIDEO: AtomicU64 = AtomicU64::new(0);
 /// Whether the screen shows, and whether the search box takes typing.
 pub static SHOWN: AtomicBool = AtomicBool::new(false);
 pub static TYPING: AtomicBool = AtomicBool::new(false);
-/// Whether left and right turn the volume, so holding them goes on turning it.
+/// Whether the volume is taken, so holding left or right goes on turning it.
 pub static SLIDING: AtomicBool = AtomicBool::new(false);
 /// Counts searches, so that results of one since replaced are dropped.
 static SEARCHES: AtomicU64 = AtomicU64::new(0);
@@ -226,12 +226,14 @@ pub fn opened(session: &Host) {
 pub fn closed(session: &Host) {
     SHOWN.store(false, Ordering::Release);
     TYPING.store(false, Ordering::Release);
+    SLIDING.store(false, Ordering::Release);
     let background = {
         let mut guard = lock();
         let Some(app) = guard.as_mut() else {
             return;
         };
         app.typing = None;
+        app.slide = false;
         app.background
     };
     {

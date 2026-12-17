@@ -148,6 +148,8 @@ pub struct App {
     pub autoplay: bool,
     /// How loud, from 0, silent, to [`LOUDEST`].
     pub volume: u8,
+    /// Accept on the volume took it: left and right turn it until accept or back lets it go.
+    pub slide: bool,
 }
 
 impl App {
@@ -170,6 +172,7 @@ impl App {
             background,
             autoplay,
             volume: volume.min(LOUDEST),
+            slide: false,
         }
     }
 
@@ -275,9 +278,23 @@ impl App {
         (at + 1 < self.entries.len()).then_some(at + 1)
     }
 
+    /// Left turns the volume down a step and right up one, as far as it goes.
+    fn turn_volume(&mut self, press: u8) -> Action {
+        let turned = if press == nav::LEFT {
+            self.volume.saturating_sub(1)
+        } else {
+            (self.volume + 1).min(LOUDEST)
+        };
+        if turned == self.volume {
+            return Action::None;
+        }
+        self.volume = turned;
+        Action::Volume(turned)
+    }
+
     /// Whether left and right turn the volume.
     pub fn sliding(&self) -> bool {
-        self.typing.is_none() && !self.turned && self.spot == VOLUME_SPOT
+        self.slide && self.typing.is_none() && !self.turned && self.spot == VOLUME_SPOT
     }
 
     /// Pause or turn what plays, from the keyboard or the controller; `None` for any other press,
@@ -319,6 +336,17 @@ impl App {
             }
             return Action::None;
         }
+        // While the volume is taken, left and right turn it, and accept or back lets it go.
+        if self.sliding() {
+            return match press {
+                nav::LEFT | nav::RIGHT => self.turn_volume(press),
+                nav::ACCEPT | nav::BACK => {
+                    self.slide = false;
+                    Action::Redraw
+                }
+                _ => Action::None,
+            };
+        }
         let last = FIRST_ROW + self.entries.len();
         match press {
             // Up goes to the switch above: the penguin button is under the first, the search box
@@ -334,19 +362,7 @@ impl App {
             nav::LEFT if self.spot == SEARCH_SPOT => self.spot = PENGUIN_SPOT,
             nav::RIGHT if self.spot == BACKGROUND_SPOT => self.spot = AUTOPLAY_SPOT,
             nav::RIGHT if self.spot == AUTOPLAY_SPOT => self.spot = VOLUME_SPOT,
-            // On the volume, left and right turn it down and up; down leaves it.
-            nav::LEFT | nav::RIGHT if self.spot == VOLUME_SPOT => {
-                let turned = if press == nav::LEFT {
-                    self.volume.saturating_sub(1)
-                } else {
-                    (self.volume + 1).min(LOUDEST)
-                };
-                if turned == self.volume {
-                    return Action::None;
-                }
-                self.volume = turned;
-                return Action::Volume(turned);
-            }
+            nav::LEFT if self.spot == VOLUME_SPOT => self.spot = AUTOPLAY_SPOT,
             nav::RIGHT if self.spot == PENGUIN_SPOT => self.spot = SEARCH_SPOT,
             nav::ACCEPT => {
                 return match self.spot {
@@ -362,6 +378,10 @@ impl App {
                     AUTOPLAY_SPOT => {
                         self.autoplay = !self.autoplay;
                         Action::Autoplay(self.autoplay)
+                    }
+                    VOLUME_SPOT => {
+                        self.slide = true;
+                        Action::Redraw
                     }
                     row => Action::Play(row - FIRST_ROW),
                 };
@@ -502,6 +522,7 @@ impl App {
             "Volume",
             self.volume,
             self.spot == VOLUME_SPOT,
+            self.sliding(),
         );
     }
 
@@ -637,7 +658,8 @@ fn draw_switch(canvas: &mut Art, rect: Rect, words: &str, on: bool, selected: bo
 
 /// A slider in `rect`: its words, then a track filled red up to `step` of [`LOUDEST`] with the knob
 /// there, both centred, and outlined when `selected`.
-fn draw_slider(canvas: &mut Art, rect: Rect, words: &str, step: u8, selected: bool) {
+/// `taken` rings the knob in the highlight's place: left and right turn it.
+fn draw_slider(canvas: &mut Art, rect: Rect, words: &str, step: u8, selected: bool, taken: bool) {
     let all = (0, i64::from(SCREEN.1));
     let size = 18.0;
     let (wide, gap, track_width) = (draw::width(draw::regular(), size, words), 12.0, 56.0);
@@ -665,7 +687,16 @@ fn draw_slider(canvas: &mut Art, rect: Rect, words: &str, step: u8, selected: bo
         height: 18.0,
     };
     draw::fill(canvas, knob, 9.0, WHITE);
-    if selected {
+    if taken {
+        let ring = Rect {
+            x: knob.x - 4.0,
+            y: knob.y - 4.0,
+            width: knob.width + 8.0,
+            height: knob.height + 8.0,
+        };
+        draw::outline(canvas, ring, ring.height / 2.0, 2.0, WHITE);
+    }
+    if selected && !taken {
         draw::outline(canvas, rect, rect.height / 2.0, 2.5, WHITE);
     }
 }
@@ -785,6 +816,13 @@ mod tests {
             ("left back to play in BG", auto, nav::LEFT, bg),
             ("not past play in BG", bg, nav::LEFT, bg),
             ("right to the volume", auto, nav::RIGHT, VOLUME_SPOT),
+            ("left back to autoplay", VOLUME_SPOT, nav::LEFT, auto),
+            (
+                "nothing right of the volume",
+                VOLUME_SPOT,
+                nav::RIGHT,
+                VOLUME_SPOT,
+            ),
             ("nothing above the switches", auto, nav::UP, auto),
             (
                 "nothing above the volume",
@@ -916,13 +954,16 @@ mod tests {
     #[test]
     fn left_and_right_hold_on_the_volume_only_where_they_turn_it() {
         type Set = fn(&mut App);
-        let cases: [(&str, usize, Set, bool); 4] = [
-            ("on the volume", VOLUME_SPOT, |_| {}, true),
-            ("on autoplay", AUTOPLAY_SPOT, |_| {}, false),
+        let cases: [(&str, usize, Set, bool); 5] = [
+            ("taken", VOLUME_SPOT, |app| app.slide = true, true),
+            ("on the volume, not taken", VOLUME_SPOT, |_| {}, false),
             (
                 "typing",
                 VOLUME_SPOT,
-                |app| app.typing = Some(String::new()),
+                |app| {
+                    app.slide = true;
+                    app.typing = Some(String::new());
+                },
                 false,
             ),
             (
@@ -930,10 +971,12 @@ mod tests {
                 VOLUME_SPOT,
                 |app| {
                     app.play(0);
+                    app.slide = true;
                     app.turned = true;
                 },
                 false,
             ),
+            ("on autoplay", AUTOPLAY_SPOT, |app| app.slide = true, false),
         ];
         for (name, spot, set, want) in cases {
             let mut app = app_with(3);
@@ -943,6 +986,58 @@ mod tests {
             let turned = matches!(app.press(nav::LEFT), Action::Volume(_));
             assert_eq!(turned, want, "{name}: left turns the volume");
         }
+    }
+
+    #[test]
+    fn accept_takes_the_volume_and_accept_or_back_lets_it_go() {
+        let mut app = App::new("penguins".into(), false, true, 10);
+        app.spot = VOLUME_SPOT;
+        // (name, press, action, volume, taken)
+        let steps = [
+            ("accept takes it", nav::ACCEPT, Action::Redraw, 10, true),
+            ("left turns it down", nav::LEFT, Action::Volume(9), 9, true),
+            (
+                "right turns it up",
+                nav::RIGHT,
+                Action::Volume(10),
+                10,
+                true,
+            ),
+            ("up stays on it", nav::UP, Action::None, 10, true),
+            ("down stays on it", nav::DOWN, Action::None, 10, true),
+            ("accept lets it go", nav::ACCEPT, Action::Redraw, 10, false),
+            (
+                "accept takes it again",
+                nav::ACCEPT,
+                Action::Redraw,
+                10,
+                true,
+            ),
+            (
+                "back lets it go, not closing",
+                nav::BACK,
+                Action::Redraw,
+                10,
+                false,
+            ),
+        ];
+        for (name, press, action, volume, taken) in steps {
+            assert_eq!(app.press(press), action, "{name}");
+            assert_eq!(
+                (app.volume, app.slide, app.spot),
+                (volume, taken, VOLUME_SPOT),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            app.press(nav::LEFT),
+            Action::Redraw,
+            "left moves once let go"
+        );
+        assert_eq!(
+            app.spot, AUTOPLAY_SPOT,
+            "left moves to autoplay once let go"
+        );
     }
 
     #[test]
@@ -956,6 +1051,7 @@ mod tests {
         for (name, volume, press, want, action) in cases {
             let mut app = App::new("penguins".into(), false, true, volume);
             app.spot = VOLUME_SPOT;
+            app.slide = true;
             assert_eq!(app.press(press), action, "{name}");
             assert_eq!((app.volume, app.spot), (want, VOLUME_SPOT), "{name}");
         }
@@ -1300,6 +1396,30 @@ mod tests {
             done.rgba != loading.rgba,
             "a row under the feed says more are loading"
         );
+        let mut slider = app_with(2);
+        slider.spot = VOLUME_SPOT;
+        let highlighted = slider.draw(&backdrop, None, None);
+        slider.slide = true;
+        let taken = slider.draw(&backdrop, None, None);
+        // Taken, the knob's ring stands in for the outline: the outline's left end goes, and the
+        // ring shows above the knob, under where the outline's top runs.
+        let red =
+            |art: &Art, x: f32, y: f32| art.rgba[((y as u32 * art.width + x as u32) * 4) as usize];
+        let (rect, middle) = (VOLUME_SLIDER, VOLUME_SLIDER.y + VOLUME_SLIDER.height / 2.0);
+        assert!(
+            red(&highlighted, rect.x + 1.0, middle) > 200,
+            "highlighted has an outline"
+        );
+        assert!(
+            red(&taken, rect.x + 1.0, middle) < 100,
+            "taken has no outline"
+        );
+        let ring = |art: &Art| {
+            (rect.x as u32 + 60..(rect.x + rect.width) as u32 - 20)
+                .any(|x| red(art, x as f32, rect.y + 3.0) > 200)
+        };
+        assert!(!ring(&highlighted), "highlighted has no ring");
+        assert!(ring(&taken), "taken rings the knob");
         assert_eq!(still.rgba.len(), (SCREEN.0 * SCREEN.1 * 4) as usize);
         assert_ne!(still.rgba, playing.rgba, "the feed moves under the video");
         let penguins = penguins();
