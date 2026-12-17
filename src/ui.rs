@@ -70,7 +70,7 @@ const CONTROLS: Rect = Rect {
     x: 16.0,
     y: (VIDEO_AT.1 + VIDEO.1) as f32 + 6.0,
     width: 480.0,
-    height: 30.0,
+    height: 24.0,
 };
 const CONTROL_GAP: f32 = 12.0;
 /// How far back and forward a skip goes, in seconds.
@@ -603,7 +603,7 @@ impl App {
         let count = CONTROL_ORDER.len() as f32;
         let wide = (CONTROLS.width - CONTROL_GAP * (count - 1.0)) / count;
         let seconds = SKIP.to_string();
-        let size = 16.0;
+        let size = 14.0;
         for (n, control) in CONTROL_ORDER.into_iter().enumerate() {
             let rect = Rect {
                 x: CONTROLS.x + n as f32 * (wide + CONTROL_GAP),
@@ -620,8 +620,8 @@ impl App {
             };
             let words = matches!(control, Control::Back | Control::Forward);
             let text = draw::width(draw::regular(), size, &seconds);
-            let glyph_size = 16.0;
-            let gap = 6.0;
+            let glyph_size = 13.0;
+            let gap = 5.0;
             let span = glyph_size + if words { gap + text } else { 0.0 };
             let left = rect.x + (rect.width - span) / 2.0;
             let middle = rect.y + rect.height / 2.0;
