@@ -3,6 +3,7 @@
 
 use pengvin_mod::screens::ScreenPoint;
 
+#[cfg(test)]
 use crate::art::Art;
 
 /// The phone's screen, in pixels.
@@ -30,6 +31,7 @@ pub const COLUMNS: u8 = 4;
 const ICON_RADII: (f32, f32) = (37.5, 42.5);
 /// The white ring around the selected icon: its colour, the gap between it and the icon, and its
 /// width.
+#[cfg(test)]
 const RING: [u8; 3] = [0xf9, 0xf9, 0xf9];
 const RING_GAP: f32 = 4.0;
 const RING_WIDTH: f32 = 2.5;
@@ -159,6 +161,7 @@ pub fn pill_rect(width: u32, height: u32) -> (u32, u32, u32, u32) {
 }
 
 /// The title's white ring around a selected icon, on a canvas just big enough for it.
+#[cfg(test)]
 pub fn ring() -> Art {
     let margin = (RING_GAP + RING_WIDTH + 1.0).ceil();
     let width = (2.0 * (ICON_RADII.0 + margin)).ceil() as u32;

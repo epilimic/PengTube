@@ -1,7 +1,5 @@
 //! PengTube's icon as pixels: the player's own picture, or the built-in red play icon.
 
-use std::path::Path;
-
 /// The icon's size on the phone's screen: the size of the title's own icons. The screen is
 /// stretched when shown, so a circle drawn on a square canvas looks round there at this size.
 pub const SIZE: (u32, u32) = (75, 85);
@@ -29,34 +27,29 @@ impl Art {
     }
 }
 
-/// The built-in icon: a red ellipse with a white play triangle, its edge smoothed over a pixel.
-pub fn built_in() -> Art {
-    let (width, height) = SIZE;
-    let (a, b) = (width as f32 / 2.0, height as f32 / 2.0);
-    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-    for y in 0..height {
-        for x in 0..width {
-            let (dx, dy) = (x as f32 + 0.5 - a, y as f32 + 0.5 - b);
-            let r = ((dx / a).powi(2) + (dy / b).powi(2)).sqrt();
-            let cover = ((1.0 - r) * a.min(b) + 0.5).clamp(0.0, 1.0);
-            // A triangle pointing right, about a third of the icon's width.
-            let (tx, half) = (dx + 4.0, 13.0);
-            let play = tx > -half * 0.8 && tx < half && dy.abs() < (half - tx) * 0.58;
-            let [r, g, b] = if play { [255, 255, 255] } else { [230, 33, 23] };
-            rgba.extend_from_slice(&[r, g, b, (cover * 255.0).round() as u8]);
-        }
-    }
-    Art {
-        width,
-        height,
-        rgba,
-    }
+/// PengTube's icon, sized for the phone's home screen. PengTube's own pictures are built into it,
+/// so nothing beside it can change or lose them.
+pub fn icon() -> Art {
+    resize(&built_in(include_bytes!("../art/icon.png")), SIZE.0, SIZE.1)
+}
+
+/// The ring around PengTube's icon while it is selected.
+pub fn ring() -> Art {
+    built_in(include_bytes!("../art/ring.png"))
+}
+
+/// The pill under the icons that names PengTube while it is selected.
+pub fn pill() -> Art {
+    built_in(include_bytes!("../art/pill.png"))
+}
+
+fn built_in(png: &[u8]) -> Art {
+    decode(png).expect("PengTube's own pictures are PNGs it reads")
 }
 
 /// Reads a PNG at its own size.
-pub fn load(path: &Path) -> Result<Art, String> {
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+fn decode(png: &[u8]) -> Result<Art, String> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png));
     // Palettes, grey and 16-bit channels come out as 8-bit RGB or RGBA.
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
@@ -172,6 +165,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pengtube_s_own_pictures_are_built_in_at_their_sizes() {
+        let cases = [
+            ("icon", icon(), SIZE),
+            ("ring", ring(), (91, 101)),
+            ("name pill", pill(), (269, 65)),
+        ];
+        for (name, art, (width, height)) in cases {
+            assert_eq!((art.width, art.height), (width, height), "{name}");
+            assert_eq!(art.rgba.len(), (width * height * 4) as usize, "{name}");
+            assert!(art.rgba.chunks(4).any(|p| p[3] == 255), "{name} shows");
+            assert!(
+                art.rgba.chunks(4).any(|p| p[3] == 0),
+                "{name} lets the phone through"
+            );
+        }
+    }
     #[test]
     fn shrinking_averages_and_transparent_pixels_lend_no_colour() {
         let (red, clear_blue) = ([255, 0, 0, 255], [0, 0, 255, 0]);

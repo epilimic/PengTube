@@ -17,8 +17,7 @@ mod player;
 mod steer;
 mod ui;
 
-use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -114,24 +113,15 @@ pub unsafe extern "C" fn pengvin_mod_entry(
         return false;
     }
     let session = SESSION.get_or_init(|| session);
-    let library = library().unwrap_or_else(|| Path::new(session.mod_dir()).join(session.mod_id()));
-    let beside = |suffix: &str| {
-        let stem = library.file_stem().unwrap_or_default().to_string_lossy();
-        Some(library.with_file_name(format!("{stem}{suffix}.png")))
-    };
-    let icon_art = load_art(session, beside(""), "icon").map_or_else(art::built_in, |icon| {
-        art::resize(&icon, art::SIZE.0, art::SIZE.1)
-    });
-    let ring_art = load_art(session, beside("-ring"), "ring").unwrap_or_else(home::ring);
-    let pill_art = load_art(session, beside("-pill"), "name pill");
-    let app_art = load_art(session, beside("-app"), "app screen").unwrap_or_else(|| {
+    let (icon_art, ring_art, pill_art) = (art::icon(), art::ring(), Some(art::pill()));
+    let app_art = {
         let (width, height) = home::SCREEN;
         art::Art {
             width,
             height,
             rgba: [15, 15, 15, 255].repeat((width * height) as usize),
         }
-    });
+    };
     let (width, height) = home::SCREEN;
     let (read_x, read_y, read_width, read_height) = home::READ;
     let watcher = |read: bool| ScreenWatcher {
@@ -185,57 +175,6 @@ pub unsafe extern "C" fn pengvin_mod_entry(
         concat!("PengTube ", env!("CARGO_PKG_VERSION"), ": loaded"),
     );
     true
-}
-
-/// The file PengTube was loaded from, which the player's pictures sit beside and are named after.
-fn library() -> Option<PathBuf> {
-    #[repr(C)]
-    struct Found {
-        file: *const std::ffi::c_char,
-        base: *mut std::ffi::c_void,
-        symbol: *const std::ffi::c_char,
-        address: *mut std::ffi::c_void,
-    }
-    unsafe extern "C" {
-        fn dladdr(address: *const std::ffi::c_void, found: *mut Found) -> std::ffi::c_int;
-    }
-    let mut found = Found {
-        file: std::ptr::null(),
-        base: std::ptr::null_mut(),
-        symbol: std::ptr::null(),
-        address: std::ptr::null_mut(),
-    };
-    // SAFETY: an address in this library and a table for the answer.
-    let known = unsafe { dladdr(library as *const std::ffi::c_void, &mut found) } != 0;
-    if !known || found.file.is_null() {
-        return None;
-    }
-    // SAFETY: the loader's name for the file, nul-terminated.
-    let file = unsafe { std::ffi::CStr::from_ptr(found.file) };
-    // As the loader named it: a link stays where the player put it.
-    Some(PathBuf::from(std::ffi::OsStr::from_bytes(file.to_bytes())))
-}
-
-/// A picture the player put beside the mod, such as `<mod>.png` for the icon; `None` when there
-/// is none or it cannot be read, and the built-in one is used.
-fn load_art(session: &Host, path: Option<PathBuf>, what: &str) -> Option<art::Art> {
-    let path = path.filter(|p| p.exists())?;
-    match art::load(&path) {
-        Ok(art) => {
-            session.log(
-                LogLevel::Info,
-                &format!("PengTube: the {what} is {}", path.display()),
-            );
-            Some(art)
-        }
-        Err(e) => {
-            session.log(LogLevel::Info, &format!(
-                "PengTube: {} is not a picture PengTube can read ({e}), using the built-in {what}",
-                path.display()
-            ));
-            None
-        }
-    }
 }
 
 /// Paints PengTube's icon, with the ring and the player's name pill when `selected`, on frames
@@ -638,13 +577,6 @@ unsafe extern "C" fn shutdown(_user: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pengtube_knows_the_file_it_was_loaded_from() {
-        let this = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
-        let found = library().and_then(|found| std::fs::canonicalize(found).ok());
-        assert_eq!(found, Some(this));
-    }
 
     #[test]
     fn while_steering_the_pad_s_sideways_are_pengtube_s_alone() {
