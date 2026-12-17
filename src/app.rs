@@ -141,11 +141,19 @@ fn setting(text: &str, name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-/// The volume step saved in `text`: full unless a step is saved, and no louder than full.
+/// The volume step saved in `text` as a percentage: 75% unless one is saved, and no louder than
+/// full.
 fn saved_volume(text: &str) -> u8 {
-    setting(text, "volume")
-        .and_then(|v| v.parse::<u8>().ok())
-        .map_or(ui::LOUDEST, |v| v.min(ui::LOUDEST))
+    let percent = setting(text, "volume").and_then(|v| v.parse::<u32>().ok());
+    percent.map_or(ui::FIRST_VOLUME, |p| {
+        let step = (p.min(100) * u32::from(ui::LOUDEST) + 50) / 100;
+        step as u8
+    })
+}
+
+/// A volume step as the percentage saved.
+fn volume_percent(step: u8) -> u32 {
+    u32::from(step.min(ui::LOUDEST)) * 100 / u32::from(ui::LOUDEST)
 }
 
 fn save(app: &App) {
@@ -157,7 +165,7 @@ fn save(app: &App) {
         "background = {}\nautoplay = {}\nvolume = {}\n",
         on(app.background),
         on(app.autoplay),
-        app.volume
+        volume_percent(app.volume)
     );
     let _ = std::fs::write(path, text);
 }
@@ -496,16 +504,26 @@ mod tests {
     }
 
     #[test]
-    fn the_saved_volume_is_read_back_full_unless_a_step_is_saved() {
+    fn the_saved_volume_is_read_back_at_75_percent_unless_one_is_saved() {
         let cases = [
-            ("a step", "volume = 3\n", 3),
-            ("none saved", "background = on\n", ui::LOUDEST),
-            ("past full", "volume = 40\n", ui::LOUDEST),
-            ("not a step", "volume = loud\n", ui::LOUDEST),
+            ("a percentage", "volume = 30\n", 6),
+            ("none saved", "background = on\n", ui::FIRST_VOLUME),
+            ("past full", "volume = 400\n", ui::LOUDEST),
+            ("not a percentage", "volume = loud\n", ui::FIRST_VOLUME),
+            ("between steps", "volume = 33\n", 7),
         ];
         for (name, text, want) in cases {
             assert_eq!(saved_volume(text), want, "{name}");
         }
+        for step in 0..=ui::LOUDEST {
+            let text = format!("volume = {}\n", volume_percent(step));
+            assert_eq!(
+                saved_volume(&text),
+                step,
+                "step {step} is read back as saved"
+            );
+        }
+        assert_eq!(volume_percent(ui::FIRST_VOLUME), 75);
     }
 
     #[test]

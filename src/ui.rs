@@ -39,8 +39,10 @@ const VOLUME_SLIDER: Rect = Rect {
     width: 152.0,
     height: 30.0,
 };
-/// The volume's steps, from silent to full.
-pub const LOUDEST: u8 = 10;
+/// The volume's steps, from silent to full, 5% each.
+pub const LOUDEST: u8 = 20;
+/// The volume until another is chosen: 75%.
+pub const FIRST_VOLUME: u8 = 15;
 const SEARCH: Rect = Rect {
     x: 16.0,
     y: 100.0,
