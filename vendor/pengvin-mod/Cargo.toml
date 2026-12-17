@@ -1,4 +1,4 @@
-# PengVIn's mod SDK, copied from crates/pengvin-mod at lobomfz/PengVIn 1f715f4c (mod ABI v1.4),
+# PengVIn's mod SDK, copied from crates/pengvin-mod at lobomfz/PengVIn c6262f04 (mod ABI v1.4),
 # because PengVIn's GitHub repository is private and its public Radicle copy leaves the SDK out.
 # The workspace settings it inherited are written out here; the code is unchanged.
 [package]
